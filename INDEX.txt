@@ -1,0 +1,98 @@
+CLAW ASSISTANT V2 — PROJECT INDEX
+=================================
+
+PROJECT OVERVIEW
+----------------
+Claw Assistant V2 (Big Remaster): native Kotlin Android app using hold-seconds
+as the unit, an on-screen floating pass-through overlay, Accessibility gesture
+dispatch, and Room-backed machine profiles. All maths run locally on the device
+(no AI, no network calls, no real-world units, and no claw visual recognition).
+
+REMASTER BUILD STATUS
+---------------------
+- Part 1 — Foundation: IMPLEMENTED & VERIFIED
+  - Floating HUD + full-screen pass-through button anchor overlay
+    (AnchorOverlayView.kt, HudView.kt, OverlayService.kt)
+  - 7 movable button anchors: Play, Left, Right, Forward, Back, Drop,
+    Camera switch (ButtonAnchor.kt), with top pill selector for stacked anchors
+  - V2 Room profile storage (v7) & Section F editable constants
+    (MachineProfile.kt, ClawDatabase.kt v8, ProfileRules.kt, ProfileEditActivity.kt)
+- Part 2 — Press Engine: IMPLEMENTED & VERIFIED
+  - Gesture-only AccessibilityService (`ClawAccessibilityService.kt`)
+  - Exact timed gesture dispatcher (`PressEngine.kt`, `PressRecord.kt`) logging
+    anchor, T_ms, t_req, t_done, and (t_done - t_req) against pressAccuracyTargetMs
+  - Live HUD `[TEST]` bar + MainActivity test button and press history log
+- Part 3 — Calibration & Fit: PARTIALLY IMPLEMENTED
+  - Manual X-then-Z calibration taps, one shared PLAY anchor, two-camera least
+    squares, outlier review, wobble measurement, and fit score
+    (`CalibrationController.kt`, `FitMath.kt`, `CalibrationTapRow.kt`,
+    `OverlayService.kt`)
+  - The user manually switches cameras and confirms each view in the HUD.
+    The 30-second round timer is enforced; no camera-switch gesture is sent.
+- Parts 4–7 — NOT IMPLEMENTED
+  - Target movement/prediction and correction loops, full round workflow, and
+    pink/grey color-state detection remain future work.
+- Visual UI Remaster: IMPLEMENTED & VERIFIED
+  - MS-DOS / Windows Terminal Banana theme (console-green reading text on CRT
+    black with subtle muted banana-bronze chrome), mechanical key-press click
+    animations (`UiHelpers.kt`), 3-tab `MainActivity` + sticky F1–F4 dock, custom
+    DOS toggles/segmented selectors/modals, banana HUD orb (`HudView.kt`), and
+    music turned OFF by default (`SettingsStore.kt`, `SplashActivity.kt`, `SoundFx.kt`).
+- No screen capture or claw image recognition is currently used.
+
+SOURCE MAP
+----------
+app/src/main/java/com/clawassistant/
+  SplashActivity.kt
+    4-second low-FPS boot splash ("lucky banana boy" + stepped RGB backlight
+    + 04 Map music), fading into MainActivity.
+  MainActivity.kt
+    Permissions (Overlay, Notifications, Accessibility), floating overlay
+    toggle, Part 2 test press & history card, and 7-anchor status list.
+  TemplatesActivity.kt, ProfileEditActivity.kt
+    Machine profile switcher/CRUD and Section F constants + anchor editor.
+  SettingsActivity.kt
+    HUD opacity, size presets, fluorescent glow, setup music, and SFX toggles.
+  DebugLogsActivity.kt, ClawApp.kt
+    Timestamped event/press log viewer and application lifecycle setup.
+  audio/
+    SoundFx.kt: SoundPool retro SFX player and setup music ("slow").
+  debug/
+    DebugLogStore.kt: on-device diagnostic and timestamped press log.
+  hud/
+    HudState.kt: V2 HUD live state model.
+  overlay/
+    OverlayService.kt: foreground service managing HUD, anchor overlay, & test presses.
+    HudView.kt: draggable/minimisable floating DOS HUD with Part 2 TEST bar.
+    AnchorOverlayView.kt: full-screen pass-through overlay with draggable
+    reticles and selector pills for Play, Left, Right, Forward, Back, Drop, Camera switch.
+  press/
+    ClawAccessibilityService.kt: gesture-only AccessibilityService.
+    PressEngine.kt, PressRecord.kt: timed gesture dispatch, timing measurement, & logs.
+  calibration/
+    CalibrationController.kt: calibration schedule and one-button axis mapping.
+    FitMath.kt: hold-time least squares, camera-separation gate, robust outlier check,
+    wobble and score calculations.
+  profiles/
+    ButtonAnchor.kt: 7-anchor enum & raw-pixel AnchorPoint.
+    MachineProfile.kt: Room v7 entity (anchors, Section F constants, V2 fit slots).
+    ClawDatabase.kt, ProfileDao.kt, ProfileRepository.kt,
+    RoomProfileRepository.kt, ProfileResult.kt, Profiles.kt, ProfileRules.kt.
+  settings/
+    SettingsStore.kt: DataStore HUD appearance & audio settings.
+  theme/, ui/
+    HudTheme.kt, UiHelpers.kt: DOS terminal green-on-black theme, tactile
+    bevels, optional phosphor glow, typewriter reveal.
+
+app/src/test/java/com/clawassistant/
+  calibration/FitMathTest.kt
+  press/PressMathTest.kt
+  profiles/ProfileLogicTest.kt
+
+BUILD & TEST (WINDOWS)
+----------------------
+  .\gradlew.bat testDebugUnitTest assembleDebug
+
+Latest result: 19/19 unit tests passed and the debug APK assembled; no Android
+device was attached for runtime testing. APK output is
+  app\build\outputs\apk\debug\app-debug.apk

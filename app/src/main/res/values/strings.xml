@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Banana Boy Winner Tool</string>
+    <string name="accessibility_service_description">Dispatches timed touch-and-hold gestures at the button anchors you placed during V2 calibration and rounds. Never reads screen text or app content.</string>
+</resources>
