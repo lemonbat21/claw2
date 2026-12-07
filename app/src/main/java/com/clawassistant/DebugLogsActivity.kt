@@ -54,7 +54,7 @@ class DebugLogsActivity : AppCompatActivity() {
             setPadding(pad, pad, pad, pad)
             setBackgroundColor(HudTheme.BLACK)
         }
-        column.addView(UiHelpers.terminalWindowBar(this, "C:\\BANANA\\EVENT.LOG") { finish() })
+        column.addView(UiHelpers.terminalWindowBar(this, "Event log") { finish() })
 
         countLabel = UiHelpers.label(this, "", HudTheme.SP_CAPTION, bold = true)
         column.addView(countLabel, UiHelpers.fullWidth(this, 10))
@@ -84,11 +84,11 @@ class DebugLogsActivity : AppCompatActivity() {
 
         val actions = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         actions.addView(
-            UiHelpers.smallButton(this, "COPY LOG", 11f, SoundFx.Effect.CONFIRM) { copyEntries() },
+            UiHelpers.smallButton(this, "Copy log", 11f, SoundFx.Effect.CONFIRM) { copyEntries() },
             actionParams(end = true)
         )
         actions.addView(
-            UiHelpers.smallButton(this, "CLEAR LOG", 11f, SoundFx.Effect.BACK) { confirmClear() },
+            UiHelpers.smallButton(this, "Clear log", 11f, SoundFx.Effect.BACK) { confirmClear() },
             actionParams(start = true, end = true)
         )
         actions.addView(

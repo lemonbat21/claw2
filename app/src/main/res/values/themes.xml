@@ -1,9 +1,12 @@
 <resources>
     <style name="AppTheme" parent="Theme.AppCompat.NoActionBar">
-        <item name="android:windowBackground">#FF040805</item>
-        <item name="android:statusBarColor">#FF040805</item>
-        <item name="android:navigationBarColor">#FF040805</item>
-        <item name="android:colorAccent">#FF35EB45</item>
+        <item name="android:windowBackground">#FF0B111C</item>
+        <item name="android:statusBarColor">#FF0B111C</item>
+        <item name="android:navigationBarColor">#FF0B111C</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="colorAccent">#FF93B6FF</item>
+        <item name="android:colorAccent">#FF93B6FF</item>
     </style>
     <style name="CaptureConsentTheme" parent="AppTheme">
         <item name="android:windowIsTranslucent">true</item>

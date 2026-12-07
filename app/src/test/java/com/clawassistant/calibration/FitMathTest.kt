@@ -237,26 +237,83 @@ class FitMathTest {
     }
 
     @Test
-    fun singleCaptureMinimumProducesValidTwoCameraModel() {
+    fun oneRoundRecoversBothCrossCameraSlopesFromThreePositions() {
         val rows = listOf(
-            tapRow(CameraView.A, 0.0, 0, 0.0, 0, 150.0, 0.0, 0.0),
-            tapRow(CameraView.B, 0.0, 0, 0.0, 0, 120.0, 0.0, 0.0),
-            tapRow(CameraView.A, 1.2, 1, 1.2, 1, 390.0, 1.2, 1.2),
-            tapRow(CameraView.B, 1.2, 1, 1.2, 1, 336.0, 1.2, 1.2)
+            tapRow(CameraView.A, 0.0, 0, 0.0, 0, 150.0),
+            tapRow(CameraView.B, 0.0, 0, 0.0, 0, 120.0),
+            tapRow(CameraView.A, 1.2, 1, 0.0, 0, 390.0),
+            tapRow(CameraView.B, 1.2, 1, 0.0, 0, 96.0),
+            tapRow(CameraView.A, 1.2, 1, 1.2, 1, 426.0),
+            tapRow(CameraView.B, 1.2, 1, 1.2, 1, 312.0)
         )
-        val res = FitMath.fitBoth(rows, MachineProfile(prizeWidthPx = 80.0), allowProgressive = true)
-        assertNull(res.modelError)
-        assertNotNull(res.fitA)
-        assertNotNull(res.fitB)
-        assertEquals(FitQuality.SINGLE_CAPTURE, res.quality)
-        assertEquals(200.0, res.fitA!!.a, 1e-6)
-        assertEquals(0.0, res.fitA.b, 1e-6)
-        assertEquals(0.0, res.fitB!!.a, 1e-6)
-        assertEquals(180.0, res.fitB.b, 1e-6)
+        val profile = MachineProfile(prizeWidthPx = 80.0)
+        val fit = FitMath.fitBoth(rows, profile)
+        assertNull(fit.modelError)
+        assertNull(fit.scoreOutOf10)
+        assertEquals(FitQuality.SINGLE_CAPTURE, fit.quality)
+        assertEquals(200.0, fit.fitA!!.a, 1e-6)
+        assertEquals(30.0, fit.fitA!!.b, 1e-6)
+        assertEquals(-20.0, fit.fitB!!.a, 1e-6)
+        assertEquals(180.0, fit.fitB!!.b, 1e-6)
+
+        val withoutIntermediate = rows.filter { it.nxCount == it.nyCount }
+        val underdetermined = FitMath.fitBoth(withoutIntermediate, profile)
+        assertNull(underdetermined.fitA)
+        assertNull(underdetermined.fitB)
+
+        val verified = rows + rows.last().copy(
+            id = 99, predictionMissPx = 16.0, predictionPrizeWidthPx = 80.0, tapSource = "DRAG_DOT"
+        )
+        assertEquals(8.0, FitMath.fitBoth(verified, profile).scoreOutOf10!!, 1e-6)
+        assertEquals(8.0, FitMath.verifiedScore(verified, profile.copy(prizeWidthPx = 40.0))!!, 1e-6)
     }
 
     @Test
-    fun progressiveUpgradesFromTwoCapturesToFullOneButtonOls() {
+    fun variedRoundsLearnDeadTimeAndImproveTheProvisionalProjection() {
+        fun a(x: Double, z: Double) = 100 + 200 * (x - 0.12).coerceAtLeast(0.0) +
+            25 * (z - 0.1).coerceAtLeast(0.0)
+        fun b(x: Double, z: Double) = 130 + 20 * (x - 0.12).coerceAtLeast(0.0) +
+            180 * (z - 0.1).coerceAtLeast(0.0)
+        val home = listOf(tapRow(CameraView.A, 0.0, 0, 0.0, 0, a(0.0, 0.0)),
+            tapRow(CameraView.B, 0.0, 0, 0.0, 0, b(0.0, 0.0)))
+        val captures = listOf(1.2 to 1.2, 0.6 to 1.8, 1.8 to 0.6).mapIndexed { round, (x, z) ->
+            listOf(
+                tapRow(CameraView.A, x, 1, 0.0, 0, a(x, 0.0)),
+                tapRow(CameraView.B, x, 1, 0.0, 0, b(x, 0.0)),
+                tapRow(CameraView.A, x, 1, z, 1, a(x, z)),
+                tapRow(CameraView.B, x, 1, z, 1, b(x, z))
+            ).map { it.copy(roundId = round.toLong() + 1) }
+        }
+        val first = FitMath.fitBoth(home + captures.first(), MachineProfile())
+        val learned = FitMath.fitBoth(home + captures.flatten(), MachineProfile())
+        assertEquals(FitQuality.SINGLE_CAPTURE, first.quality)
+        assertEquals(FitQuality.FULL_OLS, learned.quality)
+        val actual = a(0.8, 1.0)
+        val initialError = kotlin.math.abs(first.fitA!!.predict(0.8, 1, 1.0, 1) - actual)
+        assertTrue(initialError > 1.0)
+        assertEquals(actual, learned.fitA!!.predict(0.8, 1, 1.0, 1), 1e-6)
+        assertEquals(0.12, learned.fitA!!.let { it.p / it.a }, 1e-6)
+    }
+
+    @Test
+    fun sharedControlOnlyAcceptsPlayThenXThenZ() {
+        val round = DirectionPresses()
+        assertTrue(!round.take(DirectionPresses.Axis.X))
+        assertTrue(!round.take(DirectionPresses.Axis.Z))
+        assertTrue(round.start())
+        assertTrue(!round.start())
+        assertTrue(!round.take(DirectionPresses.Axis.Z))
+        assertTrue(round.take(DirectionPresses.Axis.X))
+        assertTrue(!round.take(DirectionPresses.Axis.X))
+        assertTrue(round.take(DirectionPresses.Axis.Z))
+        assertTrue(!round.take(DirectionPresses.Axis.Z))
+        assertTrue(!round.take(DirectionPresses.Axis.X))
+        assertTrue(!round.start())
+        assertTrue(DirectionPresses().start())
+    }
+
+    @Test
+    fun completeEndpointsAloneEstimateAPlaneWithoutClaimingDeadTime() {
         // Every moving capture has 1 X hold and 1 Z hold (nx=1, ny=1)
         fun uA(sx: Double, sy: Double) = 130.0 + 210.0 * sx + 25.0 * sy
         fun uB(sx: Double, sy: Double) = 110.0 + 15.0 * sx + 190.0 * sy
@@ -272,9 +329,9 @@ class FitMathTest {
         val partial = FitMath.fitBoth(twoCaps, MachineProfile(prizeWidthPx = 80.0), allowProgressive = true)
         assertEquals(FitQuality.PARTIAL_PLANE, partial.quality)
         assertEquals(210.0, partial.fitA!!.a, 1e-6)
-        assertEquals(25.0, partial.fitA.b, 1e-6)
+        assertEquals(25.0, partial.fitA!!.b, 1e-6)
         assertEquals(15.0, partial.fitB!!.a, 1e-6)
-        assertEquals(190.0, partial.fitB.b, 1e-6)
+        assertEquals(190.0, partial.fitB!!.b, 1e-6)
 
         val fullPairs = listOf(1.2 to 1.2, 0.6 to 1.8, 1.8 to 0.6, 0.6 to 0.6, 1.2 to 1.8, 1.8 to 1.2)
         val fullRows = fullPairs.flatMap { (tx, ty) ->
@@ -284,10 +341,10 @@ class FitMathTest {
             )
         }
         val full = FitMath.fitBoth(fullRows, MachineProfile(prizeWidthPx = 80.0), allowProgressive = true)
-        assertEquals(FitQuality.FULL_OLS, full.quality)
+        assertEquals(FitQuality.PARTIAL_PLANE, full.quality)
         assertNull(full.modelError)
         assertEquals(210.0, full.fitA!!.a, 1e-6)
-        assertEquals(25.0, full.fitA.b, 1e-6)
+        assertEquals(25.0, full.fitA!!.b, 1e-6)
         assertEquals(190.0, full.fitB!!.b, 1e-6)
     }
 }

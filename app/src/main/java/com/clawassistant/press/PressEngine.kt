@@ -102,11 +102,12 @@ object PressEngine {
         context: Context,
         anchor: ButtonAnchor,
         point: AnchorPoint,
+        maximumMs: Long,
         onComplete: (elapsedSec: Double, cancelled: Boolean) -> Unit
     ): Boolean {
         val service = ClawAccessibilityService.instance ?: return false
         if (!_isPressing.compareAndSet(false, true)) return false
-        val ok = service.startContinuousHold(point.x, point.y) { elapsedSec, cancelled ->
+        val ok = service.startContinuousHold(point.x, point.y, maximumMs) { elapsedSec, cancelled ->
             _isPressing.value = false
             DebugLogStore.info(
                 context,
@@ -123,8 +124,8 @@ object PressEngine {
         return ok
     }
 
-    fun stopContinuousHold(safeCancelX: Float? = null, safeCancelY: Float? = null) {
-        ClawAccessibilityService.instance?.stopContinuousHold(safeCancelX, safeCancelY)
+    fun stopContinuousHold(releaseTarget: () -> AnchorPoint?) {
+        ClawAccessibilityService.instance?.stopContinuousHold(releaseTarget)
     }
 
     private fun publishRecord(context: Context, record: PressRecord) {

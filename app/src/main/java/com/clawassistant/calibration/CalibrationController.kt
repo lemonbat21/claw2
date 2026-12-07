@@ -1,5 +1,6 @@
 package com.clawassistant.calibration
 
+import com.clawassistant.press.PressMath
 import com.clawassistant.profiles.ButtonAnchor
 import com.clawassistant.profiles.CalibrationTapRow
 import com.clawassistant.profiles.CameraView
@@ -8,54 +9,40 @@ import com.clawassistant.profiles.ProfileRules
 
 enum class CalTask {
     IDLE,
-    // Quick 1-capture idle claw reference (start/home)
-    IDLE_HOME_CAM_A,
-    IDLE_HOME_SWITCH_TO_B,
-    IDLE_HOME_CAM_B,
-    // 1-hold-X + 1-hold-Z round -> single capture at end (Cam 1 & Cam 2)
-    ROUND_WAIT_GO,
-    ROUND_HOLD_X,
-    ROUND_GAP_XZ,
-    ROUND_HOLD_Y,
-    ROUND_SETTLE_DROP,
-    ROUND_TAP_END_A,
-    ROUND_SWITCH_END_TO_B,
-    ROUND_TAP_END_B,
-    // Wall limits (optional Tmax X and Tmax Z)
-    TMAX_X_WAIT_GO,
-    TMAX_X_HOLDING,
-    TMAX_Y_WAIT_GO,
-    TMAX_Y_STEP_X_HOLDING,
-    TMAX_Y_HOLDING,
-    // Optional wobble & rulers
-    WOBBLE_WAIT_GO,
-    WOBBLE_HOLD,
-    WOBBLE_SETTLE,
-    WOBBLE_TAP,
-    MEASURE_CLAW_WIDTH_LEFT,
-    MEASURE_CLAW_WIDTH_RIGHT,
-    MEASURE_PRIZE_WIDTH_LEFT,
-    MEASURE_PRIZE_WIDTH_RIGHT,
-    // Prize marking (in both cameras)
-    PRIZE_CAM_A_LEFT,
-    PRIZE_CAM_A_RIGHT,
-    PRIZE_SWITCH_TO_B,
-    PRIZE_CAM_B,
-    AIM_CAM_A,
-    AIM_SWITCH_TO_B,
-    AIM_CAM_B
+    CAMERA_SWITCH, CAMERA_SETTLE,
+    PRESSING_PLAY, REVIEW_CALIBRATION,
+    HOME_A, HOME_B,
+    WAIT_PLAY, WAIT_X,
+    HOLD_X, SETTLE_X, AFTER_X_A, AFTER_X_B,
+    WAIT_Z, HOLD_Z, SETTLE_Z, AFTER_Z_B, AFTER_Z_A,
+    CLAW_LEFT_EDGE, CLAW_RIGHT_EDGE,
+    PRIZE_LEFT_EDGE, PRIZE_RIGHT_EDGE,
+    AIM_B,
+    SAVING
 }
 
 enum class RoundPlayState {
-    IDLE,
-    WAIT_GO,
-    HOLDING_X,
-    GAP_XZ,
-    HOLDING_Z,
-    SETTLING,
-    DRAG_DOT_A,
-    SWITCH_DOT_B,
-    DRAG_DOT_B
+    IDLE, STARTING, WAIT_X, HOLDING_X, GAP_XZ, WAIT_Z, HOLDING_Z, SETTLING,
+    DRAG_DOT_A, DRAG_DOT_B, SAVING
+}
+
+/** Each round spends X and Z in order. Dispatch consumes the slot even if the gesture fails. */
+class DirectionPresses {
+    enum class Axis { X, Z }
+    private var played = false
+    private var next: Axis? = Axis.X
+
+    fun start(): Boolean {
+        if (played) return false
+        played = true
+        return true
+    }
+
+    fun take(axis: Axis): Boolean {
+        if (!played || next != axis) return false
+        next = if (axis == Axis.X) Axis.Z else null
+        return true
+    }
 }
 
 data class CalTapRequest(
@@ -75,41 +62,99 @@ data class DragDotOverlayState(
     val missPx: Double
 )
 
-/**
- * Computes planned (Tx, Ty) calibration pairs from the profile's editable press lengths.
- * Starts with the middle balanced pair (e.g. 1.2s, 1.2s) so 1-capture minimum calibration
- * lands cleanly in the mid-field, followed by distinct off-diagonal pairs for optional rounds.
- */
-object CalibrationSchedule {
-    fun buildPairs(profile: MachineProfile): List<Pair<Double, Double>> {
-        val raw = ProfileRules.parseCalibrationPressLengths(profile.calPressLengthsSec)
-            ?: listOf(0.6, 1.2, 1.8)
-        val sorted = raw.sorted()
-        val budgetX = profile.tmaxXSec?.let { it * (profile.travelBudgetPercent / 100.0) }
-        val budgetY = profile.tmaxYSec?.let { it * (profile.travelBudgetPercent / 100.0) }
-        fun clampX(v: Double) = if (budgetX != null && budgetX > 0.0) v.coerceAtMost(budgetX) else v
-        fun clampY(v: Double) = if (budgetY != null && budgetY > 0.0) v.coerceAtMost(budgetY) else v
+/** A sampled wall hold is valid after Stop, or when it ends at an already known travel limit. */
+object TravelHold {
+    fun limitMs(availableSec: Double, knownLimitSec: Double?): Long? {
+        val seconds = minOf(availableSec, knownLimitSec ?: 45.0, 45.0)
+        return (seconds * 1000).toLong().takeIf { it >= 500 }
+    }
 
-        val mid = sorted[sorted.size / 2]
-        val list = mutableListOf(clampX(mid) to clampY(mid))
-        val n = sorted.size
-        for (i in 0 until n) {
-            val pair = clampX(sorted[i]) to clampY(sorted[(i + 1) % n])
-            if (pair !in list) list += pair
+    fun measurementSec(
+        elapsedSec: Double,
+        limitMs: Long,
+        knownLimitSec: Double?,
+        stopRequested: Boolean,
+        cancelled: Boolean,
+        stopReactionSec: Double
+    ): Double? {
+        val cap = limitMs / 1000.0
+        if (!stopRequested) return knownLimitSec?.takeIf { !cancelled && PressMath.secondsToMillis(it) <= limitMs }
+        val measured = minOf(elapsedSec, cap)
+        val travel = if (knownLimitSec == null) FitMath.computeTmax(measured, stopReactionSec) else measured
+        return travel?.takeIf { it.isFinite() && it >= 0.05 }
+    }
+}
+
+data class CalibrationPlan(val xSec: Double, val zSec: Double)
+
+object CalibrationSchedule {
+    /**
+     * Use balanced holds for the first game. After that, fill unmeasured axis lengths
+     * in both views, then try pairs away from previously measured endpoints.
+     */
+    fun suggest(
+        profile: MachineProfile,
+        rows: List<CalibrationTapRow>,
+        extendX: Boolean = false,
+        extendZ: Boolean = false
+    ): CalibrationPlan? {
+        val lengths = ProfileRules.parseCalibrationPressLengths(profile.calPressLengthsSec)
+            ?: listOf(0.6, 1.2, 1.8)
+        fun candidates(limit: Double?): List<Long> = lengths.map { length ->
+            val rounded = PressMath.secondsToMillis(length)
+            if (limit == null) rounded else minOf(rounded,
+                kotlin.math.floor(limit * profile.travelBudgetPercent * 10).toLong())
+        }.filter { PressMath.validateDurationMs(it) == null }.distinct().sorted()
+
+        val xs = candidates(profile.tmaxXSec)
+        val zs = candidates(profile.tmaxYSec)
+        if (xs.isEmpty() || zs.isEmpty()) return null
+        val available = xs.flatMap { x -> zs.mapNotNull { z ->
+            val seconds = (x + z) / 1000.0
+            val afterX = maxOf(profile.waitBeforeTapSec, profile.axisGapSec) + profile.cameraSwitchWaitSec
+            val drop = if (profile.singleButtonMode) 0.0 else profile.settleBeforeDropSec + 0.1
+            if (seconds + afterX + drop <= profile.roundTimerSec) x to z else null
+        } }
+        val active = rows.filter { !it.dropped && it.nxCount == 1 }
+        val xMarks = CameraView.entries.associateWith { camera ->
+            active.filter { it.camera == camera && it.nyCount == 0 }
+                .map { PressMath.secondsToMillis(it.sxSec) }.toSet()
         }
-        return list
+        val zMarks = CameraView.entries.associateWith { camera ->
+            active.filter { it.camera == camera && it.nyCount == 1 }
+                .map { PressMath.secondsToMillis(it.sySec) }.toSet()
+        }
+        val endpoints = active.filter { it.nyCount == 1 }.map {
+            PressMath.secondsToMillis(it.sxSec) to PressMath.secondsToMillis(it.sySec)
+        }
+        val maxX = active.maxOfOrNull { PressMath.secondsToMillis(it.sxSec) } ?: 0
+        val maxZ = endpoints.maxOfOrNull { it.second } ?: 0
+        val middleX = xs[xs.size / 2]
+        val middleZ = zs[zs.size / 2]
+        val xSpan = (xs.last() - xs.first()).coerceAtLeast(1).toDouble()
+        val zSpan = (zs.last() - zs.first()).coerceAtLeast(1).toDouble()
+        val choice = available.filter { (x, z) -> (!extendX || x > maxX) && (!extendZ || z > maxZ) }
+            .maxWithOrNull(compareBy<Pair<Long, Long>> { (x, z) ->
+                xMarks.values.count { x !in it } + zMarks.values.count { z !in it }
+            }.thenBy { (x, z) ->
+                endpoints.minOfOrNull { (eachX, eachZ) ->
+                    kotlin.math.hypot((x - eachX) / xSpan, (z - eachZ) / zSpan)
+                } ?: 0.0
+            }.thenByDescending { pair -> endpoints.count { it == pair } }
+                .thenByDescending { (x, z) -> kotlin.math.abs(x - middleX) + kotlin.math.abs(z - middleZ) })
+        return choice?.let { CalibrationPlan(it.first / 1000.0, it.second / 1000.0) }
     }
 
     /** A single PLAY control drives both axes in 1-button mode; separate controls are fallback. */
     fun xAnchor(profile: MachineProfile): ButtonAnchor? =
-        if (profile.singleButtonMode || profile.anchorPoint(ButtonAnchor.PLAY) != null) {
+        if (profile.singleButtonMode) {
             if (profile.anchorPoint(ButtonAnchor.PLAY) != null) ButtonAnchor.PLAY else null
         } else if (profile.anchorPoint(ButtonAnchor.RIGHT) != null) {
             ButtonAnchor.RIGHT
         } else null
 
     fun yAnchor(profile: MachineProfile): ButtonAnchor? =
-        if (profile.singleButtonMode || profile.anchorPoint(ButtonAnchor.PLAY) != null) {
+        if (profile.singleButtonMode) {
             if (profile.anchorPoint(ButtonAnchor.PLAY) != null) ButtonAnchor.PLAY else null
         } else if (profile.anchorPoint(ButtonAnchor.FORWARD) != null) {
             ButtonAnchor.FORWARD

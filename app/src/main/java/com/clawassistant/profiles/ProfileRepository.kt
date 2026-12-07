@@ -20,9 +20,12 @@ interface ProfileRepository {
     suspend fun update(profile: MachineProfile): ProfileResult<Unit>
     suspend fun saveAnchor(anchor: ButtonAnchor, point: AnchorPoint): ProfileResult<MachineProfile>
     suspend fun clearAnchors(id: Long): ProfileResult<MachineProfile>
-    suspend fun addTap(row: CalibrationTapRow): Long
-    suspend fun setTapDropped(tapId: Long, dropped: Boolean)
-    suspend fun deleteTap(tapId: Long)
+    suspend fun updateCalibration(
+        profileId: Long,
+        add: List<CalibrationTapRow>,
+        removeIds: List<Long>,
+        transform: (MachineProfile, List<CalibrationTapRow>) -> MachineProfile
+    ): MachineProfile?
     suspend fun clearCalibration(profileId: Long): ProfileResult<MachineProfile>
     suspend fun delete(id: Long): ProfileResult<Unit>
     suspend fun setActive(id: Long)

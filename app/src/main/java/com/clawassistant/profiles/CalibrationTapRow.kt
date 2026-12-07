@@ -35,7 +35,9 @@ data class CalibrationTapRow(
     val roundId: Long,
     val tapSource: String,
     val timestampMs: Long,
-    val dropped: Boolean = false
+    val dropped: Boolean = false,
+    val predictionMissPx: Double? = null,
+    val predictionPrizeWidthPx: Double? = null
 )
 
 enum class CameraView {

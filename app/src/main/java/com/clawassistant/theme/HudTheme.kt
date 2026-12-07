@@ -2,37 +2,33 @@ package com.clawassistant.theme
 
 import android.graphics.Color
 
-/**
- * Single palette & sizing spec for the remastered Claw Assistant V2 terminal UI.
- * Comfortable console phosphor green on deep CRT black, clear cyan highlights,
- * and generous touch-target / typography sizing across app menus and floating HUD.
- */
+/** Dark surfaces, blue actions, and high-contrast status colours shared by the app and HUD. */
 object HudTheme {
     // Console green phosphor palette
-    val GREEN: Int = Color.parseColor("#35EB45")
-    val GREEN_BRIGHT: Int = Color.parseColor("#7BFF86")
-    val GREEN_SOFT: Int = Color.parseColor("#A5E8AC")
-    val GREEN_DIM: Int = Color.parseColor("#2A7234")
-    val CYAN: Int = Color.parseColor("#2EE6C5")
+    val GREEN: Int = Color.parseColor("#E8EFFC")
+    val GREEN_BRIGHT: Int = Color.parseColor("#F6F8FF")
+    val GREEN_SOFT: Int = Color.parseColor("#B0BED2")
+    val GREEN_DIM: Int = Color.parseColor("#687A94")
+    val CYAN: Int = Color.parseColor("#93B6FF")
 
     // Subtle muted banana-bronze chrome accents
-    val BANANA_ACCENT: Int = Color.parseColor("#B5A032")
-    val BANANA_SURFACE: Int = Color.parseColor("#141508")
+    val BANANA_ACCENT: Int = Color.parseColor("#B1C8EF")
+    val BANANA_SURFACE: Int = Color.parseColor("#142137")
 
     // Deep CRT surfaces
-    val BLACK: Int = Color.parseColor("#040805")
-    val SURFACE: Int = Color.parseColor("#09120B")
-    val SURFACE_ELEVATED: Int = Color.parseColor("#102115")
-    val SURFACE_PRESSED: Int = Color.parseColor("#1B4226")
-    val BORDER_SUBTLE: Int = Color.parseColor("#1E5028")
+    val BLACK: Int = Color.parseColor("#0B111C")
+    val SURFACE: Int = Color.parseColor("#131C2B")
+    val SURFACE_ELEVATED: Int = Color.parseColor("#1D2A40")
+    val SURFACE_PRESSED: Int = Color.parseColor("#274367")
+    val BORDER_SUBTLE: Int = Color.parseColor("#354664")
 
     // Status indicators
-    val RED: Int = Color.parseColor("#FF5C5C")
-    val AMBER: Int = Color.parseColor("#F0B429")
+    val RED: Int = Color.parseColor("#FF929C")
+    val AMBER: Int = Color.parseColor("#FFD085")
 
     // Fluorescent phosphor halo toggle (synced from SettingsStore)
     @Volatile
-    var fluorescentGlowEnabled: Boolean = true
+    var fluorescentGlowEnabled: Boolean = false
 
     // Floating HUD width presets in dp (height wraps content cleanly so zero space is wasted)
     val SIZE_WIDTH_DP = intArrayOf(280, 322, 368)
@@ -44,9 +40,9 @@ object HudTheme {
     const val BUBBLE_DP = 56
 
     // App screen typography scale (sp)
-    const val SP_TITLE = 17f
-    const val SP_CARD_TITLE = 15f
-    const val SP_BODY = 13.5f
+    const val SP_TITLE = 22f
+    const val SP_CARD_TITLE = 17f
+    const val SP_BODY = 14f
     const val SP_CAPTION = 12f
     const val SP_MICRO = 11f
 

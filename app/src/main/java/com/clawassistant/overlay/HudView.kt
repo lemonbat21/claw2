@@ -23,6 +23,7 @@ import android.widget.SeekBar
 import android.widget.TextView
 import com.clawassistant.R
 import com.clawassistant.audio.SoundFx
+import com.clawassistant.hud.AimStatus
 import com.clawassistant.hud.HudPanelMode
 import com.clawassistant.hud.HudState
 import com.clawassistant.profiles.ButtonAnchor
@@ -38,8 +39,7 @@ private const val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
 
 /**
  * Remastered compact floating HUD: wraps its content with zero wasted empty space,
- * generous >=42dp touch targets, readable 11-13sp terminal text, 5-step visual
- * Calibration Wizard, and 2-camera Aim & Play runner.
+ * generous >=42dp touch targets, readable 11-13sp terminal text, guided calibration and two-camera aim and play.
  */
 class HudView(context: Context) : FrameLayout(context) {
 
@@ -55,10 +55,10 @@ class HudView(context: Context) : FrameLayout(context) {
         fun onToggleMarksVisible()
         fun onTestPressAnchor(anchor: ButtonAnchor)
         // Calibration wizard
-        fun onCalJumpStep(stepIndex: Int)
         fun onCalPrimaryAction()
+        fun onStopCalibrationHold()
+        fun onAimRecovery()
         fun onCalSecondaryAction()
-        fun onCalStopWallHold()
         fun onCalOutlierDecision(drop: Boolean)
         fun onCalCancelTask()
         fun onResumeTapCatch()
@@ -66,7 +66,6 @@ class HudView(context: Context) : FrameLayout(context) {
         fun onPlayPrimaryAction()
         fun onPlaySecondaryAction()
         fun onReAimPrize()
-        fun onToggleActiveCamera()
         fun onDotLagChanged(lagSec: Double)
         fun onOpenApp()
         fun onOpenSettings()
@@ -81,6 +80,8 @@ class HudView(context: Context) : FrameLayout(context) {
 
     private val panel = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val bubble = FrameLayout(context)
+    private lateinit var bubbleIcon: TextView
+    private val bubbleStatus = TextView(context)
     private val titleBar = LinearLayout(context)
     private val dragLabel = TextView(context)
     private val scorePill = TextView(context)
@@ -97,23 +98,29 @@ class HudView(context: Context) : FrameLayout(context) {
 
     // Calibration wizard views
     private val calSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-    private val calStepChips = mutableListOf<TextView>()
     private val calTitleText = TextView(context)
     private val calMetaText = TextView(context)
+    private val calWarningText = TextView(context)
+    private var stopOnDown = false
     private val calOutlierRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
     private val calKeepBtn = TextView(context)
     private val calDropBtn = TextView(context)
     private val calPrimaryBtn = TextView(context)
     private val calActionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
     private val calSecondaryBtn = TextView(context)
-    private val calFitBtn = TextView(context)
     private val calCloseBtn = TextView(context)
 
     // Aim & Play views
     private val playSection = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
     private val playSummaryText = TextView(context)
     private val playWarningText = TextView(context)
-    private val playCamBtn = TextView(context)
+    private val aimStatusText = TextView(context)
+    private val shotHistoryText = TextView(context)
+    private val recoveryBtn = TextView(context)
+    private val playKeepBtn = TextView(context)
+    private val playDiscardBtn = TextView(context)
+    private val playReviewRow = LinearLayout(context)
+    private val playActions = LinearLayout(context)
     private val playPrimaryBtn = TextView(context)
     private val playSecondaryBtn = TextView(context)
     private val playReAimBtn = TextView(context)
@@ -133,7 +140,6 @@ class HudView(context: Context) : FrameLayout(context) {
     private val resizeHandle = WidthResizeView(context)
     private var backgroundAlpha = HudTheme.OPACITY_DEFAULT / 100f
     private var updatingSeekBar = false
-    private var stopOnDownActive = false
     private var passThroughActive = false
 
     init {
@@ -170,24 +176,17 @@ class HudView(context: Context) : FrameLayout(context) {
         titleBar.gravity = Gravity.CENTER_VERTICAL
         titleBar.setPadding(dp(10), dp(7), dp(8), dp(7))
 
-        val miniBanana = ImageView(context).apply {
-            setImageResource(R.drawable.banana_bubble)
-            contentDescription = "Banana HUD"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-        }
-        titleBar.addView(miniBanana, LinearLayout.LayoutParams(dp(18), dp(18)).apply {
-            marginEnd = dp(6)
-        })
-
-        styleText(dragLabel, "Default", bold = true)
+        styleText(dragLabel, "Claw Assistant", bold = true)
         dragLabel.maxLines = 1
+        dragLabel.ellipsize = android.text.TextUtils.TruncateAt.END
         dragLabel.setGestureTouch(
             onMove = { dx, dy -> listener?.onDrag(dx, dy) },
             onDoubleTap = { listener?.onMinimise() }
         )
         titleBar.addView(dragLabel, LinearLayout.LayoutParams(0, WRAP, 1f))
 
-        styleText(scorePill, "--/10", bold = true, color = HudTheme.CYAN)
+        styleText(scorePill, "", bold = true, color = HudTheme.CYAN)
+        scorePill.maxLines = 2
         scorePill.setPadding(dp(6), 0, dp(6), 0)
         scorePill.setGestureTouch(
             onMove = { dx, dy -> listener?.onDrag(dx, dy) },
@@ -198,6 +197,7 @@ class HudView(context: Context) : FrameLayout(context) {
         hudButton(minimiseBtn, "—", SoundFx.Effect.BACK, minH = 34) {
             listener?.onMinimise()
         }
+        minimiseBtn.contentDescription = "Minimise floating panel"
         minimiseBtn.setPadding(dp(10), dp(4), dp(10), dp(4))
         titleBar.addView(minimiseBtn, LinearLayout.LayoutParams(WRAP, WRAP))
     }
@@ -209,21 +209,15 @@ class HudView(context: Context) : FrameLayout(context) {
         compactStatus.gravity = Gravity.CENTER_VERTICAL
         compactSection.addView(compactStatus, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        styleText(compactPressSummary, "", color = HudTheme.GREEN_SOFT)
-        compactPressSummary.visibility = GONE
-        compactSection.addView(compactPressSummary, LinearLayout.LayoutParams(MATCH, WRAP).apply {
-            topMargin = dp(2)
-        })
-
         val row = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        hudButton(compactEditBtn, "BUTTONS", SoundFx.Effect.TOGGLE) { listener?.onToggleEditAnchors() }
-        hudButton(compactCalBtn, "CALIBRATE", SoundFx.Effect.JUMP) {
+        hudButton(compactEditBtn, "Controls", SoundFx.Effect.TOGGLE) { listener?.onToggleEditAnchors() }
+        hudButton(compactCalBtn, "Calibrate", SoundFx.Effect.JUMP) {
             listener?.onSelectPanelMode(HudPanelMode.CALIBRATE)
         }
-        hudButton(compactPlayBtn, "AIM/PLAY", SoundFx.Effect.CONFIRM) {
+        hudButton(compactPlayBtn, "Aim & play", SoundFx.Effect.CONFIRM) {
             listener?.onSelectPanelMode(HudPanelMode.AIM_PLAY)
         }
         hudButton(compactToolsBtn, "⚙", SoundFx.Effect.CLICK) {
@@ -241,28 +235,15 @@ class HudView(context: Context) : FrameLayout(context) {
         calSection.setPadding(dp(10), dp(6), dp(10), dp(4))
         calSection.visibility = GONE
 
-        // Visual 5-step progress bar
-        val stepsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        val stepLabels = listOf("1.BTN", "2.PRZ", "3.WAL", "4.RND", "5.FIT")
-        calStepChips.clear()
-        stepLabels.forEachIndexed { idx, label ->
-            val stepNum = idx + 1
-            val chip = TextView(context)
-            hudButton(chip, label, SoundFx.Effect.TOGGLE, minH = 34) {
-                listener?.onCalJumpStep(stepNum)
-            }
-            chip.setPadding(dp(2), dp(4), dp(2), dp(4))
-            calStepChips += chip
-            stepsRow.addView(chip, weightParams(1f, end = if (idx < stepLabels.lastIndex) 3 else 0))
-        }
-        calSection.addView(stepsRow, LinearLayout.LayoutParams(MATCH, WRAP))
-
-        styleText(calTitleText, "STEP 1/5", bold = true)
+        styleText(calTitleText, "", bold = true)
         calSection.addView(calTitleText, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
 
         styleText(calMetaText, "", color = HudTheme.GREEN_SOFT)
         calMetaText.visibility = GONE
         calSection.addView(calMetaText, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(3) })
+
+        styleText(calWarningText, "", color = HudTheme.AMBER)
+        calSection.addView(calWarningText, LinearLayout.LayoutParams(MATCH, WRAP))
 
         // Outlier prompt buttons
         calOutlierRow.visibility = GONE
@@ -272,31 +253,21 @@ class HudView(context: Context) : FrameLayout(context) {
         calOutlierRow.addView(calDropBtn, weightParams(1f))
         calSection.addView(calOutlierRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
 
-        // Big primary wizard action (supports instant ACTION_DOWN stop during wall holds)
-        hudButton(calPrimaryBtn, "NEXT STEP", SoundFx.Effect.CONFIRM, minH = 46) {
-            if (passThroughActive) {
-                listener?.onResumeTapCatch()
-            } else if (!stopOnDownActive) {
-                listener?.onCalPrimaryAction()
-            }
+        hudButton(calPrimaryBtn, "Continue", SoundFx.Effect.CONFIRM, minH = 44) {
+            if (passThroughActive) listener?.onResumeTapCatch() else listener?.onCalPrimaryAction()
         }
-        calPrimaryBtn.setOnTouchListener { v, event ->
-            if (stopOnDownActive && event.actionMasked == MotionEvent.ACTION_DOWN) {
-                v.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                SoundFx.play(SoundFx.Effect.BACK)
-                listener?.onCalStopWallHold()
-                return@setOnTouchListener true
-            }
-            false
+        calPrimaryBtn.setOnTouchListener { _, event ->
+            if (stopOnDown && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                listener?.onStopCalibrationHold()
+                true
+            } else false
         }
         calSection.addView(calPrimaryBtn, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
 
         // Secondary + Fit + Exit row
         hudButton(calSecondaryBtn, "OPTION", SoundFx.Effect.CLICK) { listener?.onCalSecondaryAction() }
-        hudButton(calFitBtn, "RUN FIT", SoundFx.Effect.SPARKLE) { listener?.onCalJumpStep(5) }
         hudButton(calCloseBtn, "EXIT", SoundFx.Effect.BACK) { listener?.onCalCancelTask() }
         calActionRow.addView(calSecondaryBtn, weightParams(1.2f, end = 4))
-        calActionRow.addView(calFitBtn, weightParams(1f, end = 4))
         calActionRow.addView(calCloseBtn, weightParams(0.8f))
         calSection.addView(calActionRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
     }
@@ -305,19 +276,11 @@ class HudView(context: Context) : FrameLayout(context) {
         playSection.setPadding(dp(10), dp(6), dp(10), dp(4))
         playSection.visibility = GONE
 
-        val headerRow = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        styleText(playSummaryText, "Mark prize in Cam 1 & 2", bold = true)
-        headerRow.addView(playSummaryText, LinearLayout.LayoutParams(0, WRAP, 1f))
+        styleText(playSummaryText, "Mark a prize in both cameras.", bold = true)
+        playSection.addView(playSummaryText, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        hudButton(playCamBtn, "CAM 1", SoundFx.Effect.TOGGLE, minH = 36) {
-            listener?.onToggleActiveCamera()
-        }
-        playCamBtn.setPadding(dp(10), dp(4), dp(10), dp(4))
-        headerRow.addView(playCamBtn, LinearLayout.LayoutParams(WRAP, WRAP))
-        playSection.addView(headerRow, LinearLayout.LayoutParams(MATCH, WRAP))
+        styleText(aimStatusText, "", bold = true, color = HudTheme.CYAN)
+        playSection.addView(aimStatusText, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(4) })
 
         styleText(playWarningText, "", color = HudTheme.AMBER)
         playWarningText.visibility = GONE
@@ -332,16 +295,27 @@ class HudView(context: Context) : FrameLayout(context) {
         }
         playSection.addView(playPrimaryBtn, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
 
-        val row = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        hudButton(playSecondaryBtn, "UNDO", SoundFx.Effect.BACK) { listener?.onPlaySecondaryAction() }
-        hudButton(playReAimBtn, "RE-AIM", SoundFx.Effect.JUMP) { listener?.onReAimPrize() }
-        hudButton(playBackBtn, "BACK", SoundFx.Effect.BACK) {
+        hudButton(recoveryBtn, "", SoundFx.Effect.JUMP) { listener?.onAimRecovery() }
+        playSection.addView(recoveryBtn, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+
+        styleText(shotHistoryText, "", color = HudTheme.GREEN_SOFT)
+        playSection.addView(shotHistoryText, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+
+        hudButton(playKeepBtn, "Keep mark", SoundFx.Effect.CONFIRM) { listener?.onCalOutlierDecision(false) }
+        hudButton(playDiscardBtn, "Discard", SoundFx.Effect.BACK) { listener?.onCalOutlierDecision(true) }
+        playReviewRow.addView(playKeepBtn, weightParams(1f, end = 4))
+        playReviewRow.addView(playDiscardBtn, weightParams(1f))
+        playSection.addView(playReviewRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+
+        hudButton(playSecondaryBtn, "Undo", SoundFx.Effect.BACK) { listener?.onPlaySecondaryAction() }
+        hudButton(playReAimBtn, "Change prize", SoundFx.Effect.JUMP) { listener?.onReAimPrize() }
+        hudButton(playBackBtn, "Back", SoundFx.Effect.BACK) {
             listener?.onSelectPanelMode(HudPanelMode.COMPACT)
         }
-        row.addView(playSecondaryBtn, weightParams(1f, end = 4))
-        row.addView(playReAimBtn, weightParams(1f, end = 4))
-        row.addView(playBackBtn, weightParams(0.85f))
-        playSection.addView(row, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+        playActions.addView(playSecondaryBtn, weightParams(1f, end = 4))
+        playActions.addView(playReAimBtn, weightParams(1f, end = 4))
+        playActions.addView(playBackBtn, weightParams(0.85f))
+        playSection.addView(playActions, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
     }
 
     private fun buildToolsSection() {
@@ -354,6 +328,12 @@ class HudView(context: Context) : FrameLayout(context) {
 
         toolsTestRow.orientation = LinearLayout.HORIZONTAL
         toolsSection.addView(toolsTestRow, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(6) })
+
+        styleText(compactPressSummary, "", color = HudTheme.GREEN_SOFT)
+        compactPressSummary.visibility = GONE
+        toolsSection.addView(compactPressSummary, LinearLayout.LayoutParams(MATCH, WRAP).apply {
+            topMargin = dp(2)
+        })
 
         styleText(toolsLagLabel, "Dot Video Lag: 0.00s", color = HudTheme.GREEN_SOFT)
         toolsSection.addView(toolsLagLabel, LinearLayout.LayoutParams(MATCH, WRAP).apply { topMargin = dp(8) })
@@ -391,14 +371,17 @@ class HudView(context: Context) : FrameLayout(context) {
     }
 
     private fun buildMinimisedBubble() {
-        val bubbleIcon = ImageView(context).apply {
-            setImageResource(R.drawable.banana_bubble)
-            contentDescription = "Expand Banana HUD"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            val p = dp(9)
-            setPadding(p, p, p, p)
+        bubbleIcon = TextView(context).apply {
+            text = "⌃"
+            gravity = Gravity.CENTER
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 24f)
+            setTextColor(HudTheme.CYAN)
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         }
+        styleText(bubbleStatus, "", bold = true, color = HudTheme.CYAN)
+        bubbleStatus.gravity = Gravity.CENTER
         bubble.addView(bubbleIcon, LayoutParams(MATCH, MATCH))
+        bubble.addView(bubbleStatus, LayoutParams(MATCH, MATCH))
         bubble.visibility = GONE
         bubble.setGestureTouch(
             onMove = { dx, dy -> listener?.onDrag(dx, dy) },
@@ -413,12 +396,12 @@ class HudView(context: Context) : FrameLayout(context) {
     fun showState(state: HudState) {
         if (state == lastRenderedState) return
         lastRenderedState = state
-        stopOnDownActive = state.calStopOnDown
         passThroughActive = state.overlayPassThrough
+        stopOnDown = state.calibrationStop
 
-        dragLabel.text = "${state.profileName.take(10)} · ${state.placedAnchors}/${state.totalAnchors}"
-        scorePill.text = state.calScoreText
-            ?: if (state.accessibilityReady) "READY" else "NO ACC"
+        dragLabel.text = state.profileName
+        scorePill.text = state.calScoreText ?: ""
+        scorePill.visibility = if (state.calScoreText == null) GONE else VISIBLE
         scorePill.setTextColor(
             when {
                 !state.accessibilityReady -> HudTheme.RED
@@ -449,7 +432,7 @@ class HudView(context: Context) : FrameLayout(context) {
             }
         )
         val summary = state.lastPressSummary
-        if (summary != null) {
+        if (summary != null && state.panelMode == HudPanelMode.TOOLS) {
             compactPressSummary.visibility = VISIBLE
             compactPressSummary.text = summary
             compactPressSummary.setTextColor(
@@ -462,23 +445,18 @@ class HudView(context: Context) : FrameLayout(context) {
         } else {
             compactPressSummary.visibility = GONE
         }
-        compactEditBtn.text = if (state.editAnchorsMode) "LOCK" else "BUTTONS"
+        compactEditBtn.text = if (state.editAnchorsMode) "Lock" else "Controls"
         styleHudButton(compactEditBtn, highlighted = state.editAnchorsMode)
         styleHudButton(compactCalBtn, highlighted = false)
         styleHudButton(compactPlayBtn, highlighted = state.modelFitted)
     }
 
     private fun renderCalibrate(state: HudState) {
-        calStepChips.forEachIndexed { idx, chip ->
-            val stepNum = idx + 1
-            val current = stepNum == state.calStepIndex
-            val done = stepNum < state.calStepIndex
-            styleHudButton(chip, highlighted = current, dim = !current && !done)
-        }
-        calTitleText.text = state.calOutlierPrompt ?: state.calTaskLabel ?: state.calStepTitle
+        calTitleText.text = state.calTaskLabel.orEmpty()
         calTitleText.setTextColor(if (state.calOutlierPrompt != null) HudTheme.AMBER else HudTheme.GREEN_BRIGHT)
 
-        val metaParts = listOfNotNull(state.calRoundTimerText, state.calCoverageText)
+        setOptionalText(calWarningText, state.calibrationWarning)
+        val metaParts = listOfNotNull(state.calibrationProgress, state.calRoundTimerText)
         if (metaParts.isNotEmpty()) {
             calMetaText.visibility = VISIBLE
             calMetaText.text = metaParts.joinToString(" · ")
@@ -496,12 +474,12 @@ class HudView(context: Context) : FrameLayout(context) {
             calActionRow.visibility = VISIBLE
             if (state.overlayPassThrough) {
                 calPrimaryBtn.visibility = VISIBLE
-                calPrimaryBtn.text = "🎯 BACK TO TAP"
+                calPrimaryBtn.text = "Resume marking"
                 styleHudButton(calPrimaryBtn, highlighted = true)
             } else if (state.calPrimaryLabel != null) {
                 calPrimaryBtn.visibility = VISIBLE
                 calPrimaryBtn.text = state.calPrimaryLabel
-                styleHudButton(calPrimaryBtn, highlighted = true, danger = state.calStopOnDown)
+                styleHudButton(calPrimaryBtn, highlighted = true, danger = state.calibrationStop)
             } else {
                 calPrimaryBtn.visibility = GONE
             }
@@ -511,53 +489,52 @@ class HudView(context: Context) : FrameLayout(context) {
             } else {
                 calSecondaryBtn.visibility = GONE
             }
-            calFitBtn.visibility = if (state.calCanFitNow) VISIBLE else GONE
-            calCloseBtn.text = if (state.calShowCancel) "CANCEL" else "DONE"
+            calCloseBtn.text = if (state.calShowCancel) "Cancel" else "Done"
         }
     }
 
     private fun renderPlay(state: HudState) {
-        val camLabel = if (state.activeCameraView.name == "A") "CAM 1" else "CAM 2"
-        playCamBtn.text = camLabel
-        styleHudButton(playCamBtn, highlighted = true)
-
-        val prizeStr = "P1:${okMark(state.prizeCamAReady)} P2:${okMark(state.prizeCamBReady)}"
-        val holdStr = if (state.targetTxSec != null && state.targetTySec != null) {
-            String.format(Locale.US, "X=%.2fs Z=%.2fs", state.targetTxSec, state.targetTySec)
-        } else {
-            state.coverageGridText
+        val hold = if (state.targetTxSec != null && state.targetTySec != null && state.targetBlockingError == null)
+            String.format(Locale.US, "X %.2fs · Z %.2fs", state.targetTxSec, state.targetTySec) else null
+        playSummaryText.text = listOfNotNull(state.playPrompt, state.calRoundTimerText).joinToString("\n")
+        playSummaryText.setTextColor(if (state.calOutlierPrompt != null) HudTheme.AMBER else HudTheme.GREEN_BRIGHT)
+        val status = when (state.aimStatus) {
+            AimStatus.READY -> "Ready"
+            AimStatus.ESTIMATE -> "Estimate"
+            AimStatus.BLOCKED -> "Check setup"
+            AimStatus.OUT_OF_REACH -> "Out of reach"
+            null -> null
         }
-        playSummaryText.text = "$prizeStr · $holdStr"
-        playSummaryText.setTextColor(if (state.targetTxSec != null) HudTheme.CYAN else HudTheme.GREEN_BRIGHT)
+        setOptionalText(aimStatusText, status?.let { listOfNotNull(it, hold).joinToString(" · ") })
+        aimStatusText.setTextColor(when (state.aimStatus) {
+            AimStatus.READY -> HudTheme.CYAN
+            AimStatus.ESTIMATE -> HudTheme.AMBER
+            else -> HudTheme.RED
+        })
+        val warning = listOfNotNull(state.targetBlockingError ?: state.targetWarning, state.targetNextStep)
+            .joinToString(" ").takeIf { it.isNotBlank() && state.calOutlierPrompt == null }
+        setOptionalText(playWarningText, warning)
+        playWarningText.setTextColor(if (state.targetBlockingError != null) HudTheme.RED else HudTheme.AMBER)
+        setOptionalText(shotHistoryText, listOfNotNull(state.shotHistory, state.learningNote)
+            .joinToString("\n").takeIf { it.isNotBlank() })
+        setOptionalText(recoveryBtn, state.aimRecoveryLabel)
 
-        val warn = state.targetBlockingError ?: state.targetWarning
-        if (warn != null) {
-            playWarningText.visibility = VISIBLE
-            playWarningText.text = warn
-            playWarningText.setTextColor(if (state.targetBlockingError != null) HudTheme.RED else HudTheme.AMBER)
-        } else {
-            playWarningText.visibility = GONE
-        }
+        val primary = if (state.overlayPassThrough) "Resume marking" else state.playPrimaryLabel
+        playPrimaryBtn.visibility = if (primary != null) VISIBLE else GONE
+        playPrimaryBtn.text = primary
+        styleHudButton(playPrimaryBtn, highlighted = true)
+        playReviewRow.visibility = if (state.calOutlierPrompt == null) GONE else VISIBLE
+        playActions.visibility = if (state.calOutlierPrompt == null) VISIBLE else GONE
+        playSecondaryBtn.visibility = if (state.playSecondaryLabel != null) VISIBLE else GONE
+        playSecondaryBtn.text = state.playSecondaryLabel
+        playReAimBtn.visibility = if (state.targetTxSec != null && state.targetBlockingError == null &&
+            state.roundPlayState == com.clawassistant.calibration.RoundPlayState.IDLE) VISIBLE else GONE
+        playBackBtn.text = if (state.calShowCancel) "Cancel" else "Back"
+    }
 
-        if (state.overlayPassThrough) {
-            playPrimaryBtn.visibility = VISIBLE
-            playPrimaryBtn.text = "🎯 BACK TO TAP"
-            styleHudButton(playPrimaryBtn, highlighted = true)
-        } else if (state.playPrimaryLabel != null) {
-            playPrimaryBtn.visibility = VISIBLE
-            playPrimaryBtn.text = state.playPrimaryLabel
-            styleHudButton(playPrimaryBtn, highlighted = true)
-        } else {
-            playPrimaryBtn.visibility = GONE
-        }
-
-        if (state.playSecondaryLabel != null) {
-            playSecondaryBtn.visibility = VISIBLE
-            playSecondaryBtn.text = state.playSecondaryLabel
-        } else {
-            playSecondaryBtn.visibility = GONE
-        }
-        playReAimBtn.visibility = if (state.playSecondaryLabel == null) VISIBLE else GONE
+    private fun setOptionalText(view: TextView, text: String?) {
+        view.text = text
+        view.visibility = if (text == null) GONE else VISIBLE
     }
 
     private fun renderTools(state: HudState) {
@@ -587,14 +564,21 @@ class HudView(context: Context) : FrameLayout(context) {
         updatingSeekBar = false
     }
 
-    fun applyStyle(opacityPercent: Int, sizeOption: Int, minimised: Boolean) {
+    fun applyStyle(opacityPercent: Int, sizeOption: Int) {
         backgroundAlpha = opacityPercent / 100f
         currentScale = HudTheme.TEXT_SCALE[sizeOption.coerceIn(0, 2)]
         applyVisualStyle()
         applyTextSizes()
 
-        panel.visibility = if (minimised) GONE else VISIBLE
-        bubble.visibility = if (minimised) VISIBLE else GONE
+    }
+
+    fun showPill(visible: Boolean, label: String?) {
+        panel.visibility = if (visible) GONE else VISIBLE
+        bubble.visibility = if (visible) VISIBLE else GONE
+        bubbleIcon.visibility = if (label == null) VISIBLE else GONE
+        bubbleStatus.visibility = if (label == null) GONE else VISIBLE
+        bubbleStatus.text = label
+        bubble.contentDescription = if (label == null) "Expand game controls" else "$label. Expand game controls."
     }
 
     private fun applyTextSizes() {
@@ -605,6 +589,9 @@ class HudView(context: Context) : FrameLayout(context) {
         compactStatus.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_LABEL * s)
         compactPressSummary.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_STATUS * s)
         calTitleText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_LABEL * s)
+        calWarningText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_STATUS * s)
+        aimStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_LABEL * s)
+        shotHistoryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_STATUS * s)
         calMetaText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_STATUS * s)
         playSummaryText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_LABEL * s)
         playWarningText.setTextSize(TypedValue.COMPLEX_UNIT_SP, HudTheme.SP_STATUS * s)
@@ -613,12 +600,11 @@ class HudView(context: Context) : FrameLayout(context) {
         val btnSp = HudTheme.SP_BUTTON * s
         listOf(
             compactEditBtn, compactCalBtn, compactPlayBtn, compactToolsBtn,
-            calKeepBtn, calDropBtn, calPrimaryBtn, calSecondaryBtn, calFitBtn, calCloseBtn,
-            playCamBtn, playPrimaryBtn, playSecondaryBtn, playReAimBtn, playBackBtn,
+            calKeepBtn, calDropBtn, calPrimaryBtn, calSecondaryBtn, calCloseBtn,
+            recoveryBtn, playKeepBtn, playDiscardBtn, playPrimaryBtn, playSecondaryBtn, playReAimBtn, playBackBtn,
             toolsMarksBtn, toolsAppBtn, toolsSettingsBtn, toolsBackBtn
         ).forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_SP, btnSp) }
 
-        calStepChips.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.8f * s) }
         toolsTestButtons.values.forEach { it.setTextSize(TypedValue.COMPLEX_UNIT_SP, btnSp) }
     }
 
@@ -628,7 +614,7 @@ class HudView(context: Context) : FrameLayout(context) {
         val strokePx = dp(2).coerceAtLeast(1)
         val glowBorder = if (HudTheme.fluorescentGlowEnabled) HudTheme.GREEN else HudTheme.GREEN_DIM
         val orbBorder = if (HudTheme.fluorescentGlowEnabled) HudTheme.GREEN else HudTheme.BANANA_ACCENT
-        panel.background = panelBox(strokePx, dp(6), glowBorder)
+        panel.background = panelBox(strokePx, dp(14), glowBorder)
         bubble.background = panelBox(strokePx, dp(28), orbBorder)
         val barAlpha = (backgroundAlpha * 255).toInt().coerceIn(70, 255)
         titleBar.setBackgroundColor(Color.argb(barAlpha, 20, 21, 8))
@@ -650,9 +636,9 @@ class HudView(context: Context) : FrameLayout(context) {
     ): TextView = view.apply {
         text = label
         setTextColor(HudTheme.GREEN)
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         gravity = Gravity.CENTER
-        maxLines = 1
+        maxLines = 2
         minHeight = dp(minH)
         setPadding(dp(6), dp(6), dp(6), dp(6))
         styleHudButton(this, highlighted = false)
@@ -677,7 +663,7 @@ class HudView(context: Context) : FrameLayout(context) {
         view.background = GradientDrawable().apply {
             setColor(
                 when {
-                    danger -> Color.argb(230, 62, 14, 14)
+                    danger -> Color.argb(255, 75, 24, 38)
                     highlighted -> HudTheme.SURFACE_PRESSED
                     else -> HudTheme.SURFACE_ELEVATED
                 }
@@ -692,17 +678,15 @@ class HudView(context: Context) : FrameLayout(context) {
                     else -> HudTheme.GREEN_DIM
                 }
             )
-            cornerRadius = dp(4).toFloat()
+            cornerRadius = dp(9).toFloat()
         }
     }
 
     private fun styleText(view: TextView, text: String, bold: Boolean = false, color: Int = HudTheme.GREEN) {
         view.text = text
         view.setTextColor(color)
-        view.typeface = if (bold) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
+        view.typeface = if (bold) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
     }
-
-    private fun okMark(ready: Boolean): String = if (ready) "✓" else "—"
 
     private fun weightParams(weight: Float = 1f, end: Int = 0) =
         LinearLayout.LayoutParams(0, WRAP, weight).apply {

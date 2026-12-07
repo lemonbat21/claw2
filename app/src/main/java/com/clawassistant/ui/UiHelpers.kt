@@ -52,14 +52,8 @@ object UiHelpers {
         this.text = text
         setTextColor(color)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
-        typeface = if (bold) Typeface.create(Typeface.MONOSPACE, Typeface.BOLD) else Typeface.MONOSPACE
-        if (bold) letterSpacing = 0.03f
-        if (bold && HudTheme.fluorescentGlowEnabled) {
-            setShadowLayer(
-                dp(context, 4).toFloat(), 0f, 0f,
-                Color.argb(110, Color.red(color), Color.green(color), Color.blue(color))
-            )
-        }
+        typeface = if (bold) Typeface.create("sans-serif-medium", Typeface.NORMAL) else Typeface.DEFAULT
+        if (bold) letterSpacing = 0.01f
     }
 
     /** Crisp 1px terminal horizontal rule divider. */
@@ -105,19 +99,16 @@ object UiHelpers {
         onClick: () -> Unit
     ): TextView = TextView(context).apply {
         this.text = text
-        setTextColor(HudTheme.GREEN)
-        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
-        letterSpacing = 0.04f
+        setTextColor(HudTheme.BLACK)
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+        letterSpacing = 0.015f
         gravity = Gravity.CENTER
         minHeight = dp(context, HudTheme.BTN_PRIMARY_MIN_H_DP)
         val padH = dp(context, 14)
         val padV = dp(context, 12)
         setPadding(padH, padV, padH, padV)
         background = tactileButtonBackground(context, primary = true)
-        if (HudTheme.fluorescentGlowEnabled) {
-            setShadowLayer(dp(context, 3).toFloat(), 0f, 0f, Color.argb(105, 53, 235, 69))
-        }
         isClickable = true
         isFocusable = true
         attachPressAnimation(this)
@@ -136,6 +127,7 @@ object UiHelpers {
         sound: SoundFx.Effect = SoundFx.Effect.CLICK,
         onClick: () -> Unit
     ): TextView = actionButton(context, text, sound, onClick).apply {
+        setTextColor(HudTheme.GREEN)
         setTextSize(TypedValue.COMPLEX_UNIT_SP, sizeSp)
         minHeight = dp(context, HudTheme.BTN_SMALL_MIN_H_DP)
         val pH = dp(context, 12)
@@ -147,63 +139,35 @@ object UiHelpers {
     /** Styles a button as selected/active (used for tabs and segmented selectors). */
     fun setPillSelected(button: TextView, selected: Boolean) {
         val ctx = button.context
-        button.setTextColor(if (selected) HudTheme.GREEN_BRIGHT else HudTheme.GREEN_DIM)
+        button.setTextColor(if (selected) HudTheme.GREEN_BRIGHT else HudTheme.GREEN_SOFT)
         button.background = GradientDrawable().apply {
             setColor(if (selected) HudTheme.SURFACE_PRESSED else HudTheme.BLACK)
             setStroke(
                 dp(ctx, if (selected) 2 else 1).coerceAtLeast(1),
                 if (selected) HudTheme.GREEN else HudTheme.BORDER_SUBTLE
             )
-            cornerRadius = dp(ctx, 2).toFloat()
+            cornerRadius = dp(ctx, 10).toFloat()
         }
     }
 
     /** Builds pressed / enabled / disabled MS-DOS bevel drawables with optional phosphor halo. */
     fun tactileButtonBackground(context: Context, primary: Boolean): Drawable {
-        val radius = dp(context, 2).toFloat()
-        val strokePx = dp(context, 1).coerceAtLeast(1)
-
-        fun makeState(fill: Int, border: Int, glowColor: Int?): Drawable {
-            val core = GradientDrawable().apply {
-                setColor(fill)
-                setStroke(strokePx, border)
-                cornerRadius = radius
-            }
-            if (glowColor == null || !HudTheme.fluorescentGlowEnabled) return core
-            val halo = GradientDrawable().apply {
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(context, 2).coerceAtLeast(2), glowColor)
-                cornerRadius = radius + dp(context, 1)
-            }
-            return LayerDrawable(arrayOf(halo, core)).apply {
-                val inset = dp(context, 1).coerceAtLeast(1)
-                setLayerInset(1, inset, inset, inset, inset)
-            }
+        fun surface(fill: Int, border: Int? = null) = GradientDrawable().apply {
+            setColor(fill)
+            cornerRadius = dp(context, 12).toFloat()
+            if (border != null) setStroke(dp(context, 1).coerceAtLeast(1), border)
         }
-
-        val glowNormal = Color.argb(70, 53, 235, 69)
-        val glowPressed = Color.argb(145, 46, 230, 197)
-
         return StateListDrawable().apply {
-            addState(
-                intArrayOf(android.R.attr.state_pressed, android.R.attr.state_enabled),
-                makeState(HudTheme.SURFACE_PRESSED, HudTheme.CYAN, glowPressed)
-            )
-            addState(
-                intArrayOf(-android.R.attr.state_enabled),
-                makeState(HudTheme.BLACK, HudTheme.BORDER_SUBTLE, null)
-            )
-            addState(
-                intArrayOf(),
-                makeState(
-                    if (primary) HudTheme.SURFACE_ELEVATED else HudTheme.SURFACE,
-                    if (primary) HudTheme.GREEN else HudTheme.GREEN_DIM,
-                    if (primary) glowNormal else null
-                )
-            )
+            addState(intArrayOf(android.R.attr.state_pressed, android.R.attr.state_enabled),
+                surface(if (primary) HudTheme.GREEN_BRIGHT else HudTheme.SURFACE_PRESSED))
+            addState(intArrayOf(-android.R.attr.state_enabled),
+                surface(if (primary) HudTheme.GREEN_DIM else HudTheme.SURFACE))
+            addState(intArrayOf(), if (primary) surface(HudTheme.CYAN)
+                else surface(HudTheme.SURFACE_ELEVATED, HudTheme.BORDER_SUBTLE))
         }
     }
 
+    /** Applies enabled state while retaining the button's contrast. */
     fun setButtonEnabled(view: View, enabled: Boolean) {
         view.isEnabled = enabled
         view.alpha = if (enabled) 1f else 0.36f
@@ -219,52 +183,19 @@ object UiHelpers {
         context: Context,
         titlePath: String,
         onBack: (() -> Unit)? = null
-    ): LinearLayout {
-        val bar = LinearLayout(context).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            val padH = dp(context, 10)
-            val padV = dp(context, 8)
-            setPadding(padH, padV, padH, padV)
-            background = GradientDrawable().apply {
-                setColor(HudTheme.BANANA_SURFACE)
-                setStroke(dp(context, 1).coerceAtLeast(1), HudTheme.BANANA_ACCENT)
-                cornerRadius = dp(context, 2).toFloat()
-            }
-        }
-
-        val bananaIcon = ImageView(context).apply {
-            setImageResource(R.drawable.banana_bubble)
-            contentDescription = "Banana icon"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            val p = dp(context, 2)
-            setPadding(p, p, p, p)
-            background = GradientDrawable().apply {
-                setColor(HudTheme.BLACK)
-                setStroke(dp(context, 1).coerceAtLeast(1), HudTheme.BANANA_ACCENT)
-                cornerRadius = dp(context, 2).toFloat()
-            }
-        }
-        bar.addView(bananaIcon, LinearLayout.LayoutParams(dp(context, 24), dp(context, 24)).apply {
-            marginEnd = dp(context, 8)
-        })
-
-        val titleTv = label(context, titlePath, HudTheme.SP_CARD_TITLE, bold = true, color = HudTheme.GREEN)
-        bar.addView(titleTv, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-
+    ): LinearLayout = LinearLayout(context).apply {
+        orientation = LinearLayout.HORIZONTAL
+        gravity = Gravity.CENTER_VERTICAL
+        setPadding(0, dp(context, 4), 0, dp(context, 8))
         if (onBack != null) {
-            val backBtn = smallButton(context, "< BACK", 12f, SoundFx.Effect.BACK, onBack).apply {
-                minHeight = dp(context, 40)
-                val h = dp(context, 12)
-                val v = dp(context, 8)
-                setPadding(h, v, h, v)
-            }
-            bar.addView(backBtn)
-        } else {
-            val chrome = label(context, "V2", 12f, bold = true, color = HudTheme.BANANA_ACCENT)
-            bar.addView(chrome)
+            val back = smallButton(context, "‹", 22f, SoundFx.Effect.BACK, onBack)
+            back.contentDescription = "Back"
+            addView(back, LinearLayout.LayoutParams(dp(context, 44), dp(context, 44)).apply {
+                marginEnd = dp(context, 12)
+            })
         }
-        return bar
+        addView(label(context, titlePath, HudTheme.SP_TITLE, bold = true),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
     }
 
     /** Framed MS-DOS card section with boxed title and crisp divider. */
@@ -277,10 +208,10 @@ object UiHelpers {
         val card = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             background = cardBackground(context)
-            val pad = dp(context, 14)
+            val pad = dp(context, 16)
             setPadding(pad, pad, pad, pad)
         }
-        card.addView(label(context, "═> $title", HudTheme.SP_CARD_TITLE, bold = true, color = HudTheme.GREEN))
+        card.addView(label(context, title, HudTheme.SP_CARD_TITLE, bold = true, color = HudTheme.GREEN))
         if (subtitle != null) {
             card.addView(
                 label(context, subtitle, HudTheme.SP_CAPTION, color = HudTheme.GREEN_SOFT).apply {
@@ -288,22 +219,12 @@ object UiHelpers {
                 }
             )
         }
-        card.addView(
-            terminalDivider(context),
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dp(context, 1).coerceAtLeast(1)
-            ).apply {
-                topMargin = dp(context, 8)
-                bottomMargin = dp(context, 10)
-            }
-        )
         val body = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.START
         }
         buildBody(body)
-        card.addView(body)
+        card.addView(body, fullWidth(context, 12))
         return card
     }
 
@@ -327,7 +248,7 @@ object UiHelpers {
             background = GradientDrawable().apply {
                 setColor(HudTheme.BLACK)
                 setStroke(dp(context, 1).coerceAtLeast(1), HudTheme.BORDER_SUBTLE)
-                cornerRadius = dp(context, 2).toFloat()
+                cornerRadius = dp(context, 10).toFloat()
             }
         }
         val textCol = LinearLayout(context).apply {
@@ -351,7 +272,7 @@ object UiHelpers {
                     dp(context, 1).coerceAtLeast(1),
                     if (state) HudTheme.GREEN else HudTheme.BORDER_SUBTLE
                 )
-                cornerRadius = dp(context, 2).toFloat()
+                cornerRadius = dp(context, 10).toFloat()
             }
         }
         pill = smallButton(context, "", 11f, SoundFx.Effect.TOGGLE) {
@@ -415,7 +336,7 @@ object UiHelpers {
             setTextColor(HudTheme.GREEN)
             setHintTextColor(HudTheme.GREEN_DIM)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            typeface = Typeface.MONOSPACE
+            typeface = Typeface.DEFAULT
             minHeight = dp(context, 44)
             val pH = dp(context, 10)
             val pV = dp(context, 8)
@@ -428,7 +349,7 @@ object UiHelpers {
                         dp(context, 1).coerceAtLeast(1),
                         if (focused) HudTheme.GREEN else HudTheme.GREEN_DIM
                     )
-                    cornerRadius = dp(context, 2).toFloat()
+                    cornerRadius = dp(context, 10).toFloat()
                 }
             }
             applyBorder(false)
@@ -446,24 +367,10 @@ object UiHelpers {
         }
 
     /** Terminal card frame with subtle corner border & optional phosphor glow. */
-    fun cardBackground(context: Context): Drawable {
-        val radius = dp(context, 2).toFloat()
-        val stroke = dp(context, 1).coerceAtLeast(1)
-        val core = GradientDrawable().apply {
-            setColor(HudTheme.SURFACE)
-            setStroke(stroke, HudTheme.GREEN_DIM)
-            cornerRadius = radius
-        }
-        if (!HudTheme.fluorescentGlowEnabled) return core
-        val halo = GradientDrawable().apply {
-            setColor(Color.TRANSPARENT)
-            setStroke(dp(context, 2).coerceAtLeast(2), Color.argb(44, 53, 235, 69))
-            cornerRadius = radius + dp(context, 1)
-        }
-        return LayerDrawable(arrayOf(halo, core)).apply {
-            val inset = dp(context, 1).coerceAtLeast(1)
-            setLayerInset(1, inset, inset, inset, inset)
-        }
+    fun cardBackground(context: Context): Drawable = GradientDrawable().apply {
+        setColor(HudTheme.SURFACE)
+        setStroke(dp(context, 1).coerceAtLeast(1), HudTheme.BORDER_SUBTLE)
+        cornerRadius = dp(context, 16).toFloat()
     }
 
     /** Custom MS-DOS green-on-black confirmation popup dialog. */

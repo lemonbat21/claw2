@@ -1,9 +1,14 @@
 package com.clawassistant
 
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
 import android.view.Gravity
+import android.view.View
+import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -12,6 +17,8 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
 import com.clawassistant.audio.SoundFx
+import com.clawassistant.settings.PrivateDnsSettings
+import com.clawassistant.settings.PrivateDnsSettings.Mode
 import com.clawassistant.settings.SettingsStore
 import com.clawassistant.theme.HudTheme
 import com.clawassistant.ui.UiHelpers
@@ -32,6 +39,12 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var setupMusicToggle: UiHelpers.ToggleControl
     private lateinit var sfxToggle: UiHelpers.ToggleControl
     private var settingsLoaded = false
+    private lateinit var dnsStatus: TextView
+    private lateinit var dnsHelp: TextView
+    private lateinit var dnsEditor: LinearLayout
+    private lateinit var dnsMode: UiHelpers.SegmentedControl
+    private lateinit var dnsHostname: EditText
+    private var chosenDnsMode = Mode.AUTOMATIC
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -43,6 +56,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         SoundFx.onSetupActivityResumed(this)
+        if (PrivateDnsSettings.supported) refreshDns()
     }
 
     override fun onPause() {
@@ -59,19 +73,23 @@ class SettingsActivity : AppCompatActivity() {
         }
         val tint = ColorStateList.valueOf(HudTheme.GREEN)
 
-        root.addView(UiHelpers.terminalWindowBar(this, "C:\\BANANA\\SETTINGS.INI") { finish() })
+        root.addView(UiHelpers.terminalWindowBar(this, "Settings") { finish() })
 
         val contentCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
+        if (PrivateDnsSettings.supported) {
+            contentCol.addView(buildPrivateDnsCard(), UiHelpers.fullWidth(this, 10))
+        }
+
         // HUD & terminal appearance
         contentCol.addView(
-            UiHelpers.sectionCard(this, "HUD & TERMINAL LOOK") { body ->
+            UiHelpers.sectionCard(this, "Overlay appearance") { body ->
                 val opRow = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     gravity = Gravity.CENTER_VERTICAL
                 }
                 opRow.addView(
-                    UiHelpers.label(this, "Overlay Opacity", HudTheme.SP_BODY, bold = true),
+                    UiHelpers.label(this, "Overlay opacity", HudTheme.SP_BODY, bold = true),
                     LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 )
                 opacityLabel = UiHelpers.label(this, "${HudTheme.OPACITY_DEFAULT}%", HudTheme.SP_BODY, bold = true)
@@ -97,7 +115,7 @@ class SettingsActivity : AppCompatActivity() {
 
                 sizeControl = UiHelpers.segmentedSelector(
                     this,
-                    title = "HUD Window Size",
+                    title = "Panel size",
                     options = listOf("SMALL", "MEDIUM", "LARGE"),
                     initialIndex = 1
                 ) { idx ->
@@ -107,9 +125,9 @@ class SettingsActivity : AppCompatActivity() {
 
                 glowToggle = UiHelpers.toggleRow(
                     this,
-                    title = "CRT Phosphor Glow",
-                    subtitle = "Soft fluorescent green border & reticle halo",
-                    initialChecked = true
+                    title = "Highlight outlines",
+                    subtitle = "Adds a soft highlight to overlay controls",
+                    initialChecked = false
                 ) { checked ->
                     if (settingsLoaded) {
                         HudTheme.fluorescentGlowEnabled = checked
@@ -123,11 +141,11 @@ class SettingsActivity : AppCompatActivity() {
 
         // Sound & music (music OFF by default)
         contentCol.addView(
-            UiHelpers.sectionCard(this, "SOUND & MUSIC") { body ->
+            UiHelpers.sectionCard(this, "Sound") { body ->
                 setupMusicToggle = UiHelpers.toggleRow(
                     this,
-                    title = "Background & Boot Music",
-                    subtitle = "Muted by default (banana retro tracks)",
+                    title = "Background music",
+                    subtitle = "Play music while the app is open",
                     initialChecked = false
                 ) { checked ->
                     if (settingsLoaded) {
@@ -138,8 +156,8 @@ class SettingsActivity : AppCompatActivity() {
 
                 sfxToggle = UiHelpers.toggleRow(
                     this,
-                    title = "Terminal Key & Click SFX",
-                    subtitle = "Retro mechanical beep on taps & saves",
+                    title = "Button sounds",
+                    subtitle = "Play a sound on taps and saves",
                     initialChecked = true
                 ) { checked ->
                     if (settingsLoaded) {
@@ -154,14 +172,14 @@ class SettingsActivity : AppCompatActivity() {
 
         // Diagnostics & reset
         contentCol.addView(
-            UiHelpers.sectionCard(this, "OVERLAY & LOGS") { body ->
-                body.addView(UiHelpers.actionButton(this, "RESET HUD POSITION & SIZE") {
+            UiHelpers.sectionCard(this, "Maintenance") { body ->
+                body.addView(UiHelpers.actionButton(this, "Reset panel position and size") {
                     lifecycleScope.launch {
                         store.resetPosition()
                         Toast.makeText(this@SettingsActivity, "HUD placement reset.", Toast.LENGTH_SHORT).show()
                     }
                 })
-                body.addView(UiHelpers.smallButton(this, "OPEN DEBUG EVENT LOG", 12f) {
+                body.addView(UiHelpers.smallButton(this, "Open event log", 12f) {
                     startActivity(Intent(this, DebugLogsActivity::class.java))
                 }, UiHelpers.fullWidth(this, 8))
             },
@@ -176,8 +194,79 @@ class SettingsActivity : AppCompatActivity() {
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
         ).apply { bottomMargin = UiHelpers.dp(this@SettingsActivity, 8) })
 
-        root.addView(UiHelpers.actionButton(this, "< RETURN TO CONSOLE", SoundFx.Effect.BACK) { finish() })
+        root.addView(UiHelpers.actionButton(this, "Done", SoundFx.Effect.BACK) { finish() })
         setContentView(root)
+    }
+
+    private fun buildPrivateDnsCard() = UiHelpers.sectionCard(this, "Private DNS") { body ->
+        dnsStatus = UiHelpers.label(this, "", HudTheme.SP_BODY, bold = true)
+        body.addView(dnsStatus)
+        dnsEditor = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        dnsMode = UiHelpers.segmentedSelector(this, "DNS mode", Mode.entries.map { it.label }) { index ->
+            chosenDnsMode = Mode.entries[index]
+            dnsHostname.visibility = if (chosenDnsMode == Mode.CUSTOM) View.VISIBLE else View.GONE
+        }
+        dnsEditor.addView(dnsMode.view, UiHelpers.fullWidth(this, 8))
+        dnsHostname = UiHelpers.editField(this, "DNS provider hostname", numeric = false).apply {
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        dnsEditor.addView(dnsHostname, UiHelpers.fullWidth(this, 8))
+        dnsEditor.addView(UiHelpers.actionButton(this, "Apply Private DNS") { applyDns() },
+            UiHelpers.fullWidth(this, 8))
+        body.addView(dnsEditor)
+        dnsHelp = UiHelpers.label(this, "", HudTheme.SP_CAPTION, color = HudTheme.GREEN_SOFT)
+        body.addView(dnsHelp, UiHelpers.fullWidth(this, 8))
+        body.addView(UiHelpers.smallButton(this, "Open Android network settings", 12f) { openDnsSettings() },
+            UiHelpers.fullWidth(this, 8))
+    }
+
+    private fun refreshDns() {
+        val state = PrivateDnsSettings.read(this)
+        val current = state?.mode?.label ?: "Unavailable"
+        dnsStatus.text = if (state?.mode == Mode.CUSTOM && !state.hostname.isNullOrBlank()) {
+            "Current · $current · ${state.hostname}"
+        } else "Current · $current"
+
+        val writable = PrivateDnsSettings.canChange(this)
+        dnsEditor.visibility = if (writable) View.VISIBLE else View.GONE
+        dnsHelp.text = when {
+            PrivateDnsSettings.restricted(this) -> "Private DNS is managed by your device administrator."
+            writable -> "Applies to Android's Private DNS for the whole device."
+            else -> "Choose Private DNS in Android settings. Direct switching in this app requires an ADB grant."
+        }
+        chosenDnsMode = state?.mode ?: Mode.AUTOMATIC
+        dnsMode.setSelectedIndex(chosenDnsMode.ordinal)
+        dnsHostname.setText(state?.hostname.orEmpty())
+        dnsHostname.visibility = if (chosenDnsMode == Mode.CUSTOM) View.VISIBLE else View.GONE
+        dnsHostname.error = null
+    }
+
+    private fun applyDns() {
+        val input = dnsHostname.text.toString()
+        if (chosenDnsMode == Mode.CUSTOM && PrivateDnsSettings.providerHostname(input) == null) {
+            dnsHostname.error = "Enter a provider hostname, for example dns.example.com"
+            return
+        }
+        val saved = PrivateDnsSettings.apply(this, chosenDnsMode, input)
+        if (saved) refreshDns()
+        if (!PrivateDnsSettings.canChange(this)) refreshDns()
+        Toast.makeText(this,
+            if (saved) "Private DNS saved" else "Android couldn't save Private DNS. Open network settings to check.",
+            Toast.LENGTH_SHORT).show()
+    }
+
+    private fun openDnsSettings() {
+        for (action in listOf(Settings.ACTION_WIRELESS_SETTINGS, Settings.ACTION_SETTINGS)) {
+            try {
+                AppForegroundState.openSystemSettings(this, Intent(action))
+                return
+            } catch (_: ActivityNotFoundException) {
+                // Some manufacturers only expose the general Settings activity.
+            } catch (_: SecurityException) {
+                // Try the general Settings activity if the network page is restricted.
+            }
+        }
+        Toast.makeText(this, "Open Android Settings and search for Private DNS.", Toast.LENGTH_LONG).show()
     }
 
     private fun loadCurrentValues() {

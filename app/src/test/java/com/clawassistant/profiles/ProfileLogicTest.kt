@@ -11,10 +11,19 @@ import org.junit.Test
 class ProfileLogicTest {
 
     @Test
+    fun screenBoundsRejectStaleOrInvalidControlPins() {
+        assertTrue(AnchorPoint(1079f, 2399f).isInside(1080, 2400))
+        assertFalse(AnchorPoint(1080f, 100f).isInside(1080, 2400))
+        assertFalse(AnchorPoint(1079f, 2399f).isInside(2400, 1080))
+        assertFalse(AnchorPoint(-1f, 100f).isInside(1080, 2400))
+        assertFalse(AnchorPoint(Float.NaN, 100f).isInside(1080, 2400))
+    }
+
+    @Test
     fun oneButtonAndSevenAnchorModesWorkAndClearCleanly() {
         var oneBtn = MachineProfile(name = "1Btn")
         assertTrue(oneBtn.singleButtonMode)
-        assertEquals(listOf(ButtonAnchor.PLAY, ButtonAnchor.CAMERA_SWITCH), oneBtn.visibleAnchors())
+        assertEquals(listOf(ButtonAnchor.PLAY), oneBtn.visibleAnchors())
         assertEquals(0, oneBtn.placedAnchorCount())
         assertFalse(oneBtn.requiredAnchorsPlaced())
 
@@ -22,7 +31,7 @@ class ProfileLogicTest {
         assertTrue(oneBtn.requiredAnchorsPlaced())
         assertEquals(1, oneBtn.placedAnchorCount())
         oneBtn = oneBtn.withAnchor(ButtonAnchor.CAMERA_SWITCH, AnchorPoint(900f, 1400f))
-        assertEquals(2, oneBtn.placedAnchorCount())
+        assertEquals(1, oneBtn.placedAnchorCount())
         assertTrue(oneBtn.allAnchorsPlaced())
 
         var sevenBtn = MachineProfile(name = "Test", singleButtonMode = false)

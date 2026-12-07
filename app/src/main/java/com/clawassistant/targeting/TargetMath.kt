@@ -1,11 +1,14 @@
 package com.clawassistant.targeting
 
 import com.clawassistant.calibration.FitMath
+import com.clawassistant.press.PressMath
 import com.clawassistant.profiles.CalibrationTapRow
 import com.clawassistant.profiles.CameraView
 import com.clawassistant.profiles.MachineProfile
 import com.clawassistant.profiles.ProfileRules
 import kotlin.math.abs
+
+enum class AimIssue { MARK_PRIZE, CALIBRATE, CAMERAS, SHORT_HOLD, TRAVEL_LIMIT, NEED_LONGER_HOLD, TIMER }
 
 data class TargetingSolution(
     val allowed: Boolean,
@@ -13,7 +16,11 @@ data class TargetingSolution(
     val tySec: Double? = null,
     val cameraSeparation: Double? = null,
     val blockingError: String? = null,
-    val warning: String? = null
+    val warning: String? = null,
+    val issue: AimIssue? = null,
+    val nextStep: String? = null,
+    val extendX: Boolean = false,
+    val extendZ: Boolean = false
 )
 
 data class TrimSolution(
@@ -43,15 +50,15 @@ object TargetMath {
         profile: MachineProfile,
         calibrationRows: List<CalibrationTapRow>
     ): TargetingSolution {
-        val pA = profile.prizeTapAx ?: return TargetingSolution(false, blockingError = "Tap prize in Camera 1 first.")
-        val pB = profile.prizeTapBx ?: return TargetingSolution(false, blockingError = "Tap prize in Camera 2 first.")
+        val pA = profile.prizeTapAx ?: return TargetingSolution(false, blockingError = "Camera 1 prize mark is missing.", issue = AimIssue.MARK_PRIZE, nextStep = "Mark the same prize in both views.")
+        val pB = profile.prizeTapBx ?: return TargetingSolution(false, blockingError = "Camera 2 prize mark is missing.", issue = AimIssue.MARK_PRIZE, nextStep = "Mark the same prize in both views.")
 
         val hA = profile.hA; val a = profile.a; val b = profile.b; val pA0 = profile.pA; val qA = profile.qA
         val hB = profile.hB; val d = profile.d; val e = profile.e; val pB0 = profile.pB; val qB = profile.qB
         if (hA == null || a == null || b == null || pA0 == null || qA == null ||
             hB == null || d == null || e == null || pB0 == null || qB == null
         ) {
-            return TargetingSolution(false, blockingError = "Finish calibration fit before aiming.")
+            return TargetingSolution(false, blockingError = "Calibration is incomplete.", issue = AimIssue.CALIBRATE, nextStep = "Complete a calibration game.")
         }
 
         val cA = hA - pA0 - qA
@@ -60,48 +67,59 @@ object TargetMath {
         val rB = pB - cB
 
         val delta = a * e - b * d
-        val denom = abs(a * e) + abs(b * d)
-        val separation = if (denom > EPS) abs(delta) / denom else 0.0
+        val separation = FitMath.cameraSeparation(a, b, d, e) ?: 0.0
 
         // Check 1: Cameras too alike
-        if (denom <= EPS || separation < profile.camerasTooAlikeLimit) {
+        if (separation < profile.camerasTooAlikeLimit) {
             return TargetingSolution(
                 allowed = false,
                 cameraSeparation = separation,
-                blockingError = "Cameras too alike (${String.format("%.2f", separation)} < ${profile.camerasTooAlikeLimit})."
+                blockingError = "The two camera views are too alike.",
+                issue = AimIssue.CAMERAS,
+                nextStep = "Calibrate again using two distinct views."
             )
         }
 
         val tx = (e * rA - b * rB) / delta
         val ty = (a * rB - d * rA) / delta
         if (!tx.isFinite() || !ty.isFinite()) {
-            return TargetingSolution(false, blockingError = "Target calculation failed.")
+            return TargetingSolution(false, blockingError = "These marks give no usable hold times.",
+                issue = AimIssue.MARK_PRIZE, nextStep = "Mark the same prize in both views.")
         }
 
-        // Check 2: Out of reach (never press outside 0..Tmax per Rule B.15)
-        if (tx < 0.0 || ty < 0.0) {
-            return TargetingSolution(
-                allowed = false,
-                txSec = tx,
-                tySec = ty,
-                cameraSeparation = separation,
-                blockingError = "Out of reach (negative hold time)."
-            )
-        }
-        val tmaxX = profile.tmaxXSec
-        val tmaxY = profile.tmaxYSec
-        if ((tmaxX != null && tx > tmaxX) || (tmaxY != null && ty > tmaxY)) {
-            return TargetingSolution(
-                allowed = false,
-                txSec = tx,
-                tySec = ty,
-                cameraSeparation = separation,
-                blockingError = "Out of reach (exceeds machine wall Tmax)."
-            )
-        }
-
-        // Check 3: Outside calibrated range (warn, still allowed)
         val (minX, maxX, minY, maxY) = calibratedRange(profile, calibrationRows)
+        val tmaxX = profile.tmaxXSec ?: maxX.takeIf { it > 0.0 }
+        val tmaxY = profile.tmaxYSec ?: maxY.takeIf { it > 0.0 }
+        val validHold = { time: Double, limit: Double? ->
+            time >= 0.001 && time <= ProfileRules.MAX_HOLD_SEC && limit != null &&
+                time <= limit + EPS && PressMath.secondsToMillis(time) / 1000.0 <= limit + EPS
+        }
+        if (tx < 0.001 || ty < 0.001) {
+            return TargetingSolution(false, tx, ty, separation,
+                "This prize would need a reverse or zero-length hold.", issue = AimIssue.SHORT_HOLD,
+                nextStep = "Check the marks or choose a prize farther from the start.")
+        }
+        if (!validHold(tx, tmaxX) || !validHold(ty, tmaxY)) {
+            val needsX = !validHold(tx, tmaxX)
+            val needsZ = !validHold(ty, tmaxY)
+            val canExtend = tx <= ProfileRules.MAX_HOLD_SEC && ty <= ProfileRules.MAX_HOLD_SEC &&
+                (!needsX || profile.tmaxXSec == null) && (!needsZ || profile.tmaxYSec == null)
+            val axis = if (needsX && needsZ) "X and Z" else if (needsX) "X" else "Z"
+            return if (canExtend) TargetingSolution(false, tx, ty, separation,
+                "$axis needs a longer hold than calibration has measured.",
+                issue = AimIssue.NEED_LONGER_HOLD,
+                nextStep = "Calibrate a longer safe hold or choose a nearer prize.", extendX = needsX, extendZ = needsZ)
+            else TargetingSolution(false, tx, ty, separation, "$axis exceeds the travel limit.",
+                issue = AimIssue.TRAVEL_LIMIT, nextStep = "Check the marks or choose a nearer prize.")
+        }
+        // The inverse assumes the linear branch of each press. Reject solutions that would clip.
+        val projectedA = hA + FitMath.axisDisplacement(a, pA0, tx, 1) + FitMath.axisDisplacement(b, qA, ty, 1)
+        val projectedB = hB + FitMath.axisDisplacement(d, pB0, tx, 1) + FitMath.axisDisplacement(e, qB, ty, 1)
+        if (abs(projectedA - pA) > 1e-5 || abs(projectedB - pB) > 1e-5) {
+            return TargetingSolution(false, tx, ty, separation, "A hold is shorter than the learned movement delay.", issue = AimIssue.SHORT_HOLD,
+                nextStep = "Check the marks or choose a prize farther from the start.")
+        }
+
         val outX = tx < profile.outsideRangeMinMultiplier * minX || tx > profile.outsideRangeMaxMultiplier * maxX
         val outY = ty < profile.outsideRangeMinMultiplier * minY || ty > profile.outsideRangeMaxMultiplier * maxY
         val warning = if (outX || outY) "Outside calibrated range — shot will extrapolate." else null
@@ -131,7 +149,7 @@ object TargetMath {
                 val b = profile.b ?: return null
                 val p = profile.pA ?: return null
                 val q = profile.qA ?: return null
-                h + a * sxSec - p * nxCount + b * sySec - q * nyCount
+                h + FitMath.axisDisplacement(a, p, sxSec, nxCount) + FitMath.axisDisplacement(b, q, sySec, nyCount)
             }
             CameraView.B -> {
                 val h = profile.hB ?: return null
@@ -139,7 +157,7 @@ object TargetMath {
                 val e = profile.e ?: return null
                 val p = profile.pB ?: return null
                 val q = profile.qB ?: return null
-                h + d * sxSec - p * nxCount + e * sySec - q * nyCount
+                h + FitMath.axisDisplacement(d, p, sxSec, nxCount) + FitMath.axisDisplacement(e, q, sySec, nyCount)
             }
         }
     }
@@ -188,6 +206,7 @@ object TargetMath {
         uANow: Double,
         uBNow: Double
     ): TrimSolution? {
+        if (profile.singleButtonMode) return null
         val pA = profile.prizeTapAx ?: return null
         val pB = profile.prizeTapBx ?: return null
         val a = profile.a ?: return null
@@ -238,13 +257,10 @@ object TargetMath {
         profile: MachineProfile,
         rows: List<CalibrationTapRow>
     ): List<Double> {
-        val fallback = ProfileRules.parseCalibrationPressLengths(profile.calPressLengthsSec)
-            ?: listOf(0.6, 1.2, 1.8)
         val active = rows.filter { !it.dropped }
-        val xs = active.filter { it.nxCount > 0 }.mapNotNull { it.txThisRoundSec.takeIf { v -> v > 0.0 } }
-            .ifEmpty { fallback }
-        val ys = active.filter { it.nyCount > 0 }.mapNotNull { it.tyThisRoundSec.takeIf { v -> v > 0.0 } }
-            .ifEmpty { fallback }
-        return listOf(xs.min(), xs.max(), ys.min(), ys.max())
+        val xs = active.filter { it.nxCount > 0 }.map { it.sxSec }.filter { it.isFinite() && it > 0 }
+        val ys = active.filter { it.nyCount > 0 }.map { it.sySec }.filter { it.isFinite() && it > 0 }
+        return listOf(xs.minOrNull() ?: 0.0, xs.maxOrNull() ?: profile.tmaxXSec ?: 0.0,
+            ys.minOrNull() ?: 0.0, ys.maxOrNull() ?: profile.tmaxYSec ?: 0.0)
     }
 }

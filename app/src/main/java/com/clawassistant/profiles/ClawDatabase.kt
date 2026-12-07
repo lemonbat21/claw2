@@ -20,7 +20,7 @@ class V2Converters {
 /** Local V2 Room database. Only the profiles module talks directly to it. */
 @Database(
     entities = [MachineProfile::class, CalibrationTapRow::class],
-    version = 9,
+    version = 11,
     exportSchema = false
 )
 @TypeConverters(V2Converters::class)
@@ -38,11 +38,30 @@ abstract class ClawDatabase : RoomDatabase() {
                     ClawDatabase::class.java,
                     "claw.db"
                 )
-                    .addMigrations(MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+                    .addMigrations(MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }
             }
+
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE profiles ADD COLUMN modelProvisional INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE profiles ADD COLUMN prior_roundId INTEGER")
+                db.execSQL("ALTER TABLE profiles ADD COLUMN prior_modelProvisional INTEGER")
+                for (column in listOf("hA", "a", "b", "pA", "qA", "hB", "d", "e", "pB", "qB", "wobbleSigmaPx")) {
+                    db.execSQL("ALTER TABLE profiles ADD COLUMN prior_$column REAL")
+                }
+            }
+        }
+
+        private val MIGRATION_9_10 = object : Migration(9, 10) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE calibration_taps ADD COLUMN predictionMissPx REAL")
+                db.execSQL("ALTER TABLE calibration_taps ADD COLUMN predictionPrizeWidthPx REAL")
+                db.execSQL("ALTER TABLE profiles ADD COLUMN clawWidthCamBPx REAL")
+            }
+        }
 
         private val MIGRATION_8_9 = object : Migration(8, 9) {
             override fun migrate(db: SupportSQLiteDatabase) {
