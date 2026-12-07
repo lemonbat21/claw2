@@ -51,7 +51,7 @@ class TemplatesActivity : AppCompatActivity() {
             setBackgroundColor(HudTheme.BLACK)
         }
 
-        root.addView(UiHelpers.terminalWindowBar(this, "C:\\BANANA\\PROFILES.DAT") { finish() })
+        root.addView(UiHelpers.terminalWindowBar(this, "Profiles") { finish() })
 
         root.addView(
             UiHelpers.actionButton(this, "+ NEW MACHINE PROFILE", SoundFx.Effect.CONFIRM) { showNewDialog() },
@@ -111,10 +111,10 @@ class TemplatesActivity : AppCompatActivity() {
                         .putExtra(ProfileEditActivity.EXTRA_PROFILE_ID, p.id)
                 )
             }
-            val duplicate = UiHelpers.smallButton(this, "DUPLICATE", 12f) {
+            val duplicate = UiHelpers.smallButton(this, "Duplicate", 12f) {
                 lifecycleScope.launch { showIfError(repo.duplicate(p.id)) }
             }
-            val delete = UiHelpers.smallButton(this, "DELETE", 12f, SoundFx.Effect.BACK) { confirmDelete(p) }
+            val delete = UiHelpers.smallButton(this, "Delete", 12f, SoundFx.Effect.BACK) { confirmDelete(p) }
             UiHelpers.setButtonEnabled(delete, canDelete)
 
             body.addView(buttonRow(setActive, edit))
@@ -147,9 +147,9 @@ class TemplatesActivity : AppCompatActivity() {
     private fun confirmDelete(p: MachineProfile) {
         UiHelpers.confirmDialog(
             this,
-            title = "DELETE PROFILE",
+            title = "Delete PROFILE",
             message = "Delete \"${p.name}\" and all saved anchors/calibration rows? This cannot be undone.",
-            positiveLabel = "DELETE"
+            positiveLabel = "Delete"
         ) {
             lifecycleScope.launch { showIfError(repo.delete(p.id)) }
         }

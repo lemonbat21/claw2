@@ -98,6 +98,8 @@ object ProfileRules {
             return "Press accuracy target must be between 1 and 500 ms"
         }
         checkPositive("Part 2 test press hold (s)", p.pressTestHoldSec, MAX_HOLD_SEC)?.let { return it }
+        p.tmaxXSec?.let { checkPositive("X travel limit", it, MAX_HOLD_SEC)?.let { message -> return message } }
+        p.tmaxYSec?.let { checkPositive("Z travel limit", it, MAX_HOLD_SEC)?.let { message -> return message } }
         checkPositive("Round timer (s)", p.roundTimerSec, 300.0)?.let { return it }
         checkNonNegative("Human stop reaction (s)", p.humanStopReactionSec, 5.0)?.let { return it }
         checkNonNegative("Min trim hold (s)", p.minTrimHoldSec, 2.0)?.let { return it }

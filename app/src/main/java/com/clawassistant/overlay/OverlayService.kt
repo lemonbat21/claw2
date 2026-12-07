@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.PixelFormat
 import android.graphics.Point
+import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -17,22 +18,31 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
+import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.clawassistant.AppForegroundState
 import com.clawassistant.MainActivity
 import com.clawassistant.SettingsActivity
 import com.clawassistant.audio.SoundFx
 import com.clawassistant.calibration.CalTapRequest
 import com.clawassistant.calibration.CalTask
 import com.clawassistant.calibration.CalibrationSchedule
+import com.clawassistant.calibration.CalibrationPlan
+import com.clawassistant.calibration.CorrectionLearning
+import com.clawassistant.calibration.FitQuality
 import com.clawassistant.calibration.DragDotOverlayState
+import com.clawassistant.calibration.DirectionPresses
+import com.clawassistant.calibration.DirectionPresses.Axis
 import com.clawassistant.calibration.FitMath
 import com.clawassistant.calibration.RoundPlayState
 import com.clawassistant.calibration.TapTargetMode
+import com.clawassistant.calibration.TravelHold
 import com.clawassistant.calibration.TwoCameraFitResult
 import com.clawassistant.debug.DebugLogStore
+import com.clawassistant.hud.AimStatus
 import com.clawassistant.hud.HudPanelMode
 import com.clawassistant.hud.HudState
 import com.clawassistant.hud.HudStateHolder
@@ -44,12 +54,15 @@ import com.clawassistant.profiles.AnchorPoint
 import com.clawassistant.profiles.ButtonAnchor
 import com.clawassistant.profiles.CalibrationTapRow
 import com.clawassistant.profiles.CameraView
+import com.clawassistant.profiles.CorrectionModelBackup
 import com.clawassistant.profiles.MachineProfile
 import com.clawassistant.profiles.ProfileResult
 import com.clawassistant.profiles.ProfileRules
 import com.clawassistant.profiles.Profiles
+import com.clawassistant.settings.HudPlacement
 import com.clawassistant.settings.HudSettings
 import com.clawassistant.settings.SettingsStore
+import com.clawassistant.targeting.AimIssue
 import com.clawassistant.targeting.TargetMath
 import com.clawassistant.targeting.TargetingSolution
 import com.clawassistant.theme.HudTheme
@@ -64,9 +77,7 @@ import kotlin.math.roundToInt
 
 /**
  * Foreground service owning the compact floating HUD and full-screen pass-through overlay.
- * Handles 1-button anchors (PLAY/X/Z + CAM), Press Engine, 5-step visual calibration wizard
- * (including marking the prize from both cameras), two-camera targeting, live dot animation,
- * and drag-the-dot correction.
+ * Coordinates the shared game control, two-camera measurements, timed play, and correction review.
  */
 class OverlayService : Service(), HudView.Listener {
 
@@ -74,6 +85,7 @@ class OverlayService : Service(), HudView.Listener {
         const val ACTION_STOP = "com.clawassistant.action.STOP_HUD"
         private const val ACTION_SET_EDIT_ANCHORS = "com.clawassistant.action.SET_EDIT_ANCHORS"
         private const val ACTION_OPEN_CAL_PANEL = "com.clawassistant.action.OPEN_CAL_PANEL"
+        private const val ACTION_OPEN_TOOLS_PANEL = "com.clawassistant.action.OPEN_TOOLS_PANEL"
         private const val ACTION_OPEN_PLAY_PANEL = "com.clawassistant.action.OPEN_PLAY_PANEL"
         private const val EXTRA_EDIT_ANCHORS = "edit_anchors"
         private const val CHANNEL_RUNNING = "claw_hud_running"
@@ -83,9 +95,8 @@ class OverlayService : Service(), HudView.Listener {
         private const val PERMISSION_CHECK_MS = 2000L
         private const val TIMER_TICK_MS = 100L
         private const val DOT_ANIM_TICK_MS = 50L
-        private const val CAM_TAP_MS = 100L
         private const val PLAY_TAP_MS = 100L
-        private const val TMAX_STEP_X_SEC = 0.4
+        private const val PRESS_DISPATCH_MS = 32L
 
         @Volatile
         var isRunning: Boolean = false
@@ -100,8 +111,7 @@ class OverlayService : Service(), HudView.Listener {
         }
 
         fun setEditAnchorsMode(context: Context, edit: Boolean) {
-            if (!isRunning) return
-            context.startService(
+            ContextCompat.startForegroundService(context,
                 Intent(context, OverlayService::class.java)
                     .setAction(ACTION_SET_EDIT_ANCHORS)
                     .putExtra(EXTRA_EDIT_ANCHORS, edit)
@@ -109,24 +119,31 @@ class OverlayService : Service(), HudView.Listener {
         }
 
         fun openCalibrationPanel(context: Context) {
-            if (!isRunning) return
-            context.startService(
+            ContextCompat.startForegroundService(context,
                 Intent(context, OverlayService::class.java).setAction(ACTION_OPEN_CAL_PANEL)
             )
         }
 
         fun openPlayPanel(context: Context) {
-            if (!isRunning) return
-            context.startService(
+            ContextCompat.startForegroundService(context,
                 Intent(context, OverlayService::class.java).setAction(ACTION_OPEN_PLAY_PANEL)
             )
         }
+        fun openToolsPanel(context: Context) {
+            ContextCompat.startForegroundService(context,
+                Intent(context, OverlayService::class.java).setAction(ACTION_OPEN_TOOLS_PANEL))
+        }
     }
 
-    private data class PendingOutlier(val tapId: Long, val prompt: String)
+    private data class PendingOutlier(
+        val tapId: Long, val prompt: String, val correction: CalibrationTapRow? = null,
+        val refitRoundId: Long? = null
+    )
+
+    private data class CalibrationMark(val task: CalTask, val camera: CameraView)
+    private data class ManualHold(val axis: Axis, var stopRequested: Boolean = false)
 
     private data class DotAnimSegment(
-        val camera: CameraView,
         val uStart: Double,
         val uEnd: Double,
         val startNanos: Long,
@@ -138,6 +155,9 @@ class OverlayService : Service(), HudView.Listener {
     private lateinit var hudParams: WindowManager.LayoutParams
     private lateinit var anchorParams: WindowManager.LayoutParams
     private var hud: HudView? = null
+    private var controlPatch: View? = null
+    private var controlPoint: AnchorPoint? = null
+    private var dispatchingControl = false
     private var anchorOverlay: AnchorOverlayView? = null
 
     @Volatile
@@ -154,47 +174,59 @@ class OverlayService : Service(), HudView.Listener {
     private var isPressing = false
     private var latestPress: PressRecord? = null
     private var lastOverlayTouchable: Boolean? = null
+    private var windowsHidden: Boolean? = null
 
-    // Calibration wizard state
-    private var calStepIndex = 1
     private var calTask = CalTask.IDLE
     private var calRoundIndex = 0
+    private var nextCalibration: CalibrationPlan? = null
+    private var calibrationIsLive = false
+    private var manualHold: ManualHold? = null
+    private var lastCalibrationMark: CalibrationMark? = null
+    private var addedHomeMarks = false
+    private var learntXLimit: Double? = null
+    private var learntZLimit: Double? = null
+    private var learningNote: String? = null
+    private var calibrationNotice: String? = null
+    private var recentMisses: List<Double> = emptyList()
     private var activeRoundId = 0L
     private var roundTxSec = 0.0
     private var roundTySec = 0.0
     private var roundSxSec = 0.0
     private var roundSySec = 0.0
-    private var roundNx = 0
-    private var roundNy = 0
     private var roundGoNanos: Long? = null
-    private var stepHoldStartNanos: Long? = null
+    private var directionPresses = DirectionPresses()
+    private var session = 0L
+    private var roundProfile: MachineProfile? = null
+    private val calibrationSamples = mutableListOf<CalibrationTapRow>()
     private var widthFirstEdgeU: Double? = null
-    private var prizeFirstEdgeY: Float? = null
     private var resumeTapTaskAfterRuler: CalTask? = null
-    private val wobbleSamplesPx = mutableListOf<Double>()
-    private var wobbleTargetCount = 3
     private val reviewedOutlierTapIds = mutableSetOf<Long>()
     private var activeOutlier: PendingOutlier? = null
+    private var busy = false
 
-    // Aim & Play state
     private var activeCameraView = CameraView.A
+    private var requestedCamera = CameraView.A
+    private var cameraReadyStartsX = false
+    private var afterCameraSwitch: (() -> Unit)? = null
+    private var aimReady = false
+    private var aimA: AnchorPoint? = null
+    private var aimWidth: Double? = null
+    private var armedShot: TargetingSolution? = null
     private var roundPlayState = RoundPlayState.IDLE
-    private var shotSxSec = 0.0
-    private var shotSySec = 0.0
-    private var dotAnimCamA: DotAnimSegment? = null
-    private var dotAnimCamB: DotAnimSegment? = null
+    private val dotAnimations = mutableMapOf<CameraView, MutableList<DotAnimSegment>>()
     private var dragPredictedU = 0.0
     private var dragCurrentU = 0.0
-    private val lastCorrectionTapIds = mutableListOf<Long>()
-    private val recentMissesPx = mutableListOf<Double>()
+    private val correctionSamples = mutableListOf<CalibrationTapRow>()
 
     private var startX = 0
     private var startY = 0
     private var startW = 0
-    private var lastAppliedPosX: Int? = null
-    private var lastAppliedPosY: Int? = null
-    private var lastAppliedMinimised: Boolean? = null
-    private var lastAppliedSizeOption: Int? = null
+    private var lastPlacement: HudPlacement? = null
+    private var lastLandscape: Boolean? = null
+    private var hudIsPill = false
+    private var hudPillLabel: String? = null
+    private var motionExpanded = false
+    private var dragMoved = false
 
     private val handler = Handler(Looper.getMainLooper())
     private var pendingTaskRunnable: Runnable? = null
@@ -215,7 +247,7 @@ class OverlayService : Service(), HudView.Listener {
     private val roundTimerTick = object : Runnable {
         override fun run() {
             if (expireTimedRoundIfNeeded()) return
-            if (roundGoNanos != null || stepHoldStartNanos != null) {
+            if (roundGoNanos != null) {
                 publishHudAndOverlayState()
                 handler.postDelayed(this, TIMER_TICK_MS)
             }
@@ -276,9 +308,17 @@ class OverlayService : Service(), HudView.Listener {
             repo.observeActiveProfile().collect { profile ->
                 val changedProfile = profile?.id != activeProfile?.id
                 activeProfile = profile
-                if (changedProfile && profile != null) {
-                    syncInitialWizardStep(profile)
+                if (changedProfile) {
+                    resetRound()
+                    aimReady = false
+                    profileTaps = emptyList()
+                    calRoundIndex = 0
+                    learningNote = null
+                    calibrationNotice = null
+                    reviewedOutlierTapIds.clear()
                     tapsJob?.cancel()
+                }
+                if (changedProfile && profile != null) {
                     tapsJob = serviceScope.launch {
                         repo.observeTaps(profile.id).collect { rows ->
                             profileTaps = rows
@@ -287,7 +327,17 @@ class OverlayService : Service(), HudView.Listener {
                         }
                     }
                 }
+                refreshCalibrationPlan()
                 publishHudAndOverlayState()
+            }
+        }
+        serviceScope.launch {
+            AppForegroundState.overlaySuspended.collect { suspended ->
+                if (suspended && (roundGoNanos != null || manualHold != null || dispatchingControl)) {
+                    abortRound("Game interrupted. Start a fresh round when you return.")
+                } else {
+                    publishHudAndOverlayState()
+                }
             }
         }
         serviceScope.launch {
@@ -319,33 +369,39 @@ class OverlayService : Service(), HudView.Listener {
         when (intent?.action) {
             ACTION_STOP -> stopSelf()
             ACTION_SET_EDIT_ANCHORS -> {
+                if (roundInProgress()) return START_STICKY
                 editAnchorsMode = intent.getBooleanExtra(EXTRA_EDIT_ANCHORS, false)
                 if (editAnchorsMode) {
                     anchorsVisible = true
-                    panelMode = HudPanelMode.COMPACT
+                    panelMode = HudPanelMode.CALIBRATE
+                    if (latestSettings.minimised) serviceScope.launch { store.setMinimised(false) }
                 }
                 publishHudAndOverlayState()
             }
             ACTION_OPEN_CAL_PANEL -> {
-                editAnchorsMode = false
-                panelMode = HudPanelMode.CALIBRATE
-                activeProfile?.let { syncInitialWizardStep(it) }
-                publishHudAndOverlayState()
+                onSelectPanelMode(HudPanelMode.CALIBRATE)
             }
+            ACTION_OPEN_TOOLS_PANEL -> onSelectPanelMode(HudPanelMode.TOOLS)
             ACTION_OPEN_PLAY_PANEL -> {
-                editAnchorsMode = false
-                panelMode = HudPanelMode.AIM_PLAY
-                publishHudAndOverlayState()
+                onSelectPanelMode(HudPanelMode.AIM_PLAY)
             }
         }
         return START_STICKY
     }
 
     override fun onDestroy() {
+        val finishingHold = manualHold != null && PressEngine.isPressing.value
+        releaseManualIfActive()
         handler.removeCallbacksAndMessages(null)
+        removeControlPatch()
         serviceScope.cancel()
         anchorOverlay?.let { runCatching { windowManager.removeView(it) } }
-        hud?.let { runCatching { windowManager.removeView(it) } }
+        hud?.let { view ->
+            view.listener = null
+            if (finishingHold) {
+                handler.postDelayed({ runCatching { windowManager.removeView(view) } }, 120L)
+            } else runCatching { windowManager.removeView(view) }
+        }
         anchorOverlay = null
         hud = null
         isRunning = false
@@ -355,32 +411,21 @@ class OverlayService : Service(), HudView.Listener {
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
         super.onConfigurationChanged(newConfig)
-        hud?.let { view ->
-            keepInsideScreen()
-            runCatching { windowManager.updateViewLayout(view, hudParams) }
-        }
+        if (roundInProgress()) abortRound("Screen changed. Finish the game and check the button position.")
+        applySettings(latestSettings)
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     private fun syncRoundProgressFromTaps(rows: List<CalibrationTapRow>) {
-        if (calTask != CalTask.IDLE) return
-        val completedRounds = rows
-            .filter { !it.dropped && it.tapSource.startsWith("CAL_") && it.nyCount > 0 }
-            .map { it.roundId }
-            .distinct()
-            .size
-        calRoundIndex = completedRounds
+        calRoundIndex = rows.filter { !it.dropped && it.tapSource.startsWith("CAL_") && it.nyCount > 0 }
+            .groupBy { it.roundId }.count { (_, samples) -> samples.map { it.camera }.distinct().size == 2 }
+        recentMisses = CorrectionLearning.recentMissesPx(rows)
+        refreshCalibrationPlan()
     }
 
-    private fun syncInitialWizardStep(p: MachineProfile) {
-        calStepIndex = when {
-            !p.requiredAnchorsPlaced() -> 1
-            p.prizeTapAx == null || p.prizeTapBx == null || p.prizeWidthPx == null -> 2
-            p.tmaxXSec == null || p.tmaxYSec == null -> 3
-            !p.isModelFitted() -> 4
-            else -> 5
-        }
+    private fun refreshCalibrationPlan() {
+        nextCalibration = activeProfile?.let { CalibrationSchedule.suggest(it, profileTaps) }
     }
 
     // ---------- Windows & Pass-through ----------
@@ -405,9 +450,6 @@ class OverlayService : Service(), HudView.Listener {
             onAnchorMoved = { anchor, point -> persistAnchor(anchor, point) }
             onEditDoneClicked = {
                 editAnchorsMode = false
-                if (panelMode == HudPanelMode.CALIBRATE && activeProfile?.requiredAnchorsPlaced() == true && calStepIndex == 1) {
-                    calStepIndex = 2
-                }
                 publishHudAndOverlayState()
             }
             onCalibrationTap = { rawX, rawY, mode ->
@@ -418,8 +460,6 @@ class OverlayService : Service(), HudView.Listener {
                 overlayPassThrough = false
                 handleCalibrationSkipTap()
             }
-            onCalibrationCancel = { resetCalTask("CANCELLED") }
-            onQuickFlipCamera = { handleQuickFlipCamera() }
             onTogglePassThrough = {
                 overlayPassThrough = true
                 toast("Tap game freely — tap BACK TO TAP on HUD when ready")
@@ -429,15 +469,15 @@ class OverlayService : Service(), HudView.Listener {
                 if (anchor == ButtonAnchor.CAMERA_SWITCH) {
                     handleQuickFlipCamera()
                 } else {
-                    toast("Tap the prize/claw — not the PLAY button!")
+                    toast("Tap the prize or claw away from the game control.")
                 }
             }
             onDragDotMoved = { newU ->
-                dragCurrentU = newU
-                publishOverlayOnly()
+                if (activeOutlier == null && !busy) {
+                    dragCurrentU = newU
+                    publishOverlayOnly()
+                }
             }
-            onDragDotSave = { saveDragDotFix() }
-            onDragDotSkip = { advanceAfterDragDot(saved = false) }
         }
         windowManager.addView(anchorOverlay, anchorParams)
     }
@@ -452,10 +492,19 @@ class OverlayService : Service(), HudView.Listener {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = screen.x - dp(HudTheme.SIZE_WIDTH_DP[1]) - dp(12)
-            y = dp(148)
+            x = screen.x - dp(HudTheme.SIZE_WIDTH_DP[1]) - dp(8)
+            y = dp(8)
         }
-        hud = HudView(this).apply { listener = this@OverlayService }
+        hud = HudView(this).apply {
+            listener = this@OverlayService
+            addOnLayoutChangeListener { view, _, _, _, _, _, _, _, _ ->
+                val oldY = hudParams.y
+                keepInsideScreen()
+                if (hudParams.y != oldY) view.post {
+                    if (view.isAttachedToWindow) windowManager.updateViewLayout(view, hudParams)
+                }
+            }
+        }
         windowManager.addView(hud, hudParams)
     }
 
@@ -472,63 +521,22 @@ class OverlayService : Service(), HudView.Listener {
 
     private fun currentTapRequest(): CalTapRequest? {
         val feature = activeProfile?.clawTapFeature ?: MachineProfile.DEFAULT_CLAW_TAP_FEATURE
+        fun claw(camera: CameraView, checkpoint: String, canSkip: Boolean = false) =
+            CalTapRequest("Tap the ${feature.lowercase()} $checkpoint.", camera, true, canSkip, requireConfirm = true)
+        fun prize(prompt: String, camera: CameraView) =
+            CalTapRequest(prompt, camera, false, false, requireConfirm = true)
         return when (calTask) {
-            CalTask.PRIZE_CAM_A_LEFT -> CalTapRequest(
-                prompt = "CAM 1: TAP LEFT EDGE OF PRIZE → ✓ SAVE",
-                camera = CameraView.A, allowEdgeRuler = false, allowSkip = false, showPrizeHint = true, requireConfirm = true
-            )
-            CalTask.PRIZE_CAM_A_RIGHT -> CalTapRequest(
-                prompt = "CAM 1: TAP RIGHT EDGE OF PRIZE → ✓ SAVE",
-                camera = CameraView.A, allowEdgeRuler = false, allowSkip = false, showPrizeHint = true, requireConfirm = true
-            )
-            CalTask.PRIZE_CAM_B -> CalTapRequest(
-                prompt = "CAM 2: PAINT CENTRE OF PRIZE → ✓ SAVE",
-                camera = CameraView.B, allowEdgeRuler = false, allowSkip = false, showPrizeHint = true, requireConfirm = true
-            )
-            CalTask.AIM_CAM_A -> CalTapRequest(
-                prompt = "CAM 1: PAINT PRIZE CENTRE → ✓ SAVE",
-                camera = CameraView.A, allowEdgeRuler = false, allowSkip = false, showPrizeHint = true, requireConfirm = true
-            )
-            CalTask.AIM_CAM_B -> CalTapRequest(
-                prompt = "CAM 2: PAINT PRIZE CENTRE → ✓ SAVE",
-                camera = CameraView.B, allowEdgeRuler = false, allowSkip = false, showPrizeHint = true, requireConfirm = true
-            )
-            CalTask.ROUND_TAP_X_A -> CalTapRequest(
-                prompt = "CAM 1: TAP ${feature.uppercase()} (AFTER X)",
-                camera = CameraView.A, allowEdgeRuler = true, allowSkip = true
-            )
-            CalTask.ROUND_TAP_X_B -> CalTapRequest(
-                prompt = "CAM 2: TAP ${feature.uppercase()} (AFTER X)",
-                camera = CameraView.B, allowEdgeRuler = true, allowSkip = true
-            )
-            CalTask.ROUND_TAP_Y_FIRST -> CalTapRequest(
-                prompt = "CAM 2: TAP ${feature.uppercase()} (AFTER Z)",
-                camera = CameraView.B, allowEdgeRuler = true, allowSkip = true
-            )
-            CalTask.ROUND_TAP_Y_SECOND -> CalTapRequest(
-                prompt = "CAM 1: TAP ${feature.uppercase()} (AFTER Z)",
-                camera = CameraView.A, allowEdgeRuler = true, allowSkip = true
-            )
-            CalTask.WOBBLE_TAP -> CalTapRequest(
-                prompt = "WOBBLE ${wobbleSamplesPx.size + 1}/$wobbleTargetCount: TAP CLAW IN CAM 1",
-                camera = CameraView.A, allowEdgeRuler = true, allowSkip = false
-            )
-            CalTask.MEASURE_CLAW_WIDTH_LEFT -> CalTapRequest(
-                prompt = "CLAW RULER 1/2: TAP LEFT EDGE OF CLAW",
-                camera = null, allowEdgeRuler = false, allowSkip = false
-            )
-            CalTask.MEASURE_CLAW_WIDTH_RIGHT -> CalTapRequest(
-                prompt = "CLAW RULER 2/2: TAP RIGHT EDGE OF CLAW",
-                camera = null, allowEdgeRuler = false, allowSkip = false
-            )
-            CalTask.MEASURE_PRIZE_WIDTH_LEFT -> CalTapRequest(
-                prompt = "PRIZE WIDTH 1/2: TAP LEFT EDGE OF PRIZE",
-                camera = null, allowEdgeRuler = false, allowSkip = false
-            )
-            CalTask.MEASURE_PRIZE_WIDTH_RIGHT -> CalTapRequest(
-                prompt = "PRIZE WIDTH 2/2: TAP RIGHT EDGE OF PRIZE",
-                camera = null, allowEdgeRuler = false, allowSkip = false
-            )
+            CalTask.HOME_A -> claw(CameraView.A, "when the claw stops at its starting position", canSkip = true)
+            CalTask.HOME_B -> claw(CameraView.B, "at the start", canSkip = true)
+            CalTask.AFTER_X_A -> claw(CameraView.A, "after X")
+            CalTask.AFTER_X_B -> claw(CameraView.B, "after X")
+            CalTask.AFTER_Z_A -> claw(CameraView.A, "after Z")
+            CalTask.AFTER_Z_B -> claw(CameraView.B, "after Z")
+            CalTask.PRIZE_LEFT_EDGE -> prize("Mark the prize's left edge.", CameraView.A)
+            CalTask.PRIZE_RIGHT_EDGE -> prize("Mark the prize's right edge.", CameraView.A)
+            CalTask.AIM_B -> prize("Mark the same prize in Camera 2.", CameraView.B)
+            CalTask.CLAW_LEFT_EDGE -> prize("Mark the claw's left edge.", activeCameraView)
+            CalTask.CLAW_RIGHT_EDGE -> prize("Mark the claw's right edge.", activeCameraView)
             else -> null
         }
     }
@@ -555,11 +563,13 @@ class OverlayService : Service(), HudView.Listener {
 
     private fun updateAnchorWindowTouchable() {
         val overlay = anchorOverlay ?: return
-        val needsTouch = !overlayPassThrough &&
+        val needsTouch = !AppForegroundState.overlaySuspended.value && !overlayPassThrough &&
             (editAnchorsMode || currentTapRequest() != null || currentDragDotState() != null)
         if (needsTouch == lastOverlayTouchable) return
         lastOverlayTouchable = needsTouch
         anchorParams.flags = if (needsTouch) touchableOverlayFlags() else passThroughFlags()
+        anchorParams.alpha = if (needsTouch || Build.VERSION.SDK_INT < 31) 1f else
+            getSystemService(android.hardware.input.InputManager::class.java).maximumObscuringOpacityForTouch
         runCatching { windowManager.updateViewLayout(overlay, anchorParams) }
         val hudView = hud
         if (hudView != null) {
@@ -586,21 +596,36 @@ class OverlayService : Service(), HudView.Listener {
 
     private fun publishOverlayOnly() {
         val p = activeProfile
-        val tapReq = if (editAnchorsMode) null else currentTapRequest()
-        val dragDot = if (editAnchorsMode) null else currentDragDotState()
+        val hidden = AppForegroundState.overlaySuspended.value
+        if (hidden != windowsHidden) {
+            windowsHidden = hidden
+            anchorOverlay?.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+            hud?.let { view ->
+                view.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+                val flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                hudParams.flags = if (hidden) flags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE else flags
+                runCatching { windowManager.updateViewLayout(view, hudParams) }
+            }
+        }
+        if (hidden) {
+            removeControlPatch()
+            updateAnchorWindowTouchable()
+            return
+        }
+        val tapReq = if (editAnchorsMode || overlayPassThrough) null else currentTapRequest()
+        val dragDot = if (editAnchorsMode || overlayPassThrough) null else currentDragDotState()
         updateAnchorWindowTouchable()
         val (liveU, liveY) = computeLiveDot(p)
-        val firstEdge = if (calTask == CalTask.PRIZE_CAM_A_RIGHT ||
-            calTask == CalTask.MEASURE_CLAW_WIDTH_RIGHT ||
-            calTask == CalTask.MEASURE_PRIZE_WIDTH_RIGHT
-        ) widthFirstEdgeU?.toFloat() else null
+        updateControlPatch(p)
+        val firstEdge = widthFirstEdgeU?.toFloat()
+            .takeIf { calTask == CalTask.PRIZE_RIGHT_EDGE || calTask == CalTask.CLAW_RIGHT_EDGE }
 
         anchorOverlay?.setState(
             profile = p,
             editMode = editAnchorsMode,
-            markersVisible = anchorsVisible,
+            markersVisible = editAnchorsMode || (anchorsVisible && panelMode == HudPanelMode.TOOLS),
             activeCamera = activeCameraView,
-            showTargetingGuides = panelMode == HudPanelMode.AIM_PLAY || calStepIndex == 2,
+            showTargetingGuides = panelMode == HudPanelMode.AIM_PLAY && aimReady && calTask == CalTask.IDLE,
             tapRequest = tapReq,
             liveDotU = liveU,
             liveDotY = liveY,
@@ -609,22 +634,120 @@ class OverlayService : Service(), HudView.Listener {
         )
     }
 
+    private enum class ControlAction(val description: String) {
+        PLAY("Play"), X("Hold X once"), Z("Hold Z once")
+    }
+
+    private fun controlAction(profile: MachineProfile): ControlAction? {
+        if (busy || activeOutlier != null || editAnchorsMode || !usableControlPins(profile)) return null
+        return when (panelMode) {
+            HudPanelMode.CALIBRATE -> when (calTask) {
+                CalTask.WAIT_PLAY -> ControlAction.PLAY
+                CalTask.WAIT_X -> ControlAction.X
+                CalTask.WAIT_Z -> ControlAction.Z.takeUnless { zHoldCannotFit() }
+                else -> null
+            }
+            HudPanelMode.AIM_PLAY -> if (calTask != CalTask.IDLE) null else when (roundPlayState) {
+                RoundPlayState.IDLE -> ControlAction.PLAY.takeIf {
+                    aimReady && evaluateAim(profile).allowed
+                }
+                RoundPlayState.WAIT_X -> ControlAction.X.takeUnless { targetedXCannotFit() }
+                RoundPlayState.WAIT_Z -> ControlAction.Z.takeUnless { targetedZCannotFit() }
+                else -> null
+            }
+            else -> null
+        }
+    }
+
+    private fun updateControlPatch(profile: MachineProfile?) {
+        val p = roundProfile ?: profile
+        val point = p?.anchorPoint(ButtonAnchor.PLAY)
+        if (p == null || point == null || !isOnScreen(point) || !p.singleButtonMode || editAnchorsMode || dispatchingControl ||
+            !PressEngine.isServiceReady()
+        ) {
+            removeControlPatch()
+            return
+        }
+        val action = controlAction(p)
+        if (action == null && !roundInProgress() && panelMode != HudPanelMode.AIM_PLAY) {
+            removeControlPatch()
+            return
+        }
+        if (point != controlPoint) removeControlPatch()
+        val patch = controlPatch ?: View(this).also { view ->
+            val size = dp(44)
+            val params = WindowManager.LayoutParams(
+                size, size, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                touchableOverlayFlags() or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.LEFT
+                x = (point.x - size / 2).roundToInt()
+                y = (point.y - size / 2).roundToInt()
+                if (Build.VERSION.SDK_INT >= 28) {
+                    layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+            view.setOnClickListener { onSharedControlTap() }
+            windowManager.addView(view, params)
+            controlPoint = point
+            controlPatch = view
+        }
+        val label = action?.description ?: "Control waiting for the current step"
+        if (patch.contentDescription != label) {
+            patch.contentDescription = label
+            patch.background = action?.let {
+                GradientDrawable().apply {
+                    cornerRadius = dp(8).toFloat()
+                    setStroke(dp(2), HudTheme.CYAN)
+                }
+            }
+        }
+    }
+
+    private fun removeControlPatch() {
+        controlPatch?.let { runCatching { windowManager.removeViewImmediate(it) } }
+        controlPatch = null
+        controlPoint = null
+    }
+
+    private fun onSharedControlTap() {
+        val p = roundProfile ?: activeProfile ?: return
+        if (!p.singleButtonMode || dispatchingControl || AppForegroundState.overlaySuspended.value ||
+            expireTimedRoundIfNeeded()
+        ) return
+        val action = controlAction(p)
+        if (action == null) {
+            if (!roundInProgress() && panelMode == HudPanelMode.AIM_PLAY) {
+                toast("Mark a reachable prize in both cameras before playing.")
+            }
+            return
+        }
+        when (panelMode) {
+            HudPanelMode.CALIBRATE -> when (action) {
+                ControlAction.PLAY -> startCalibrationPlay(p)
+                ControlAction.X -> beginCalibrationX()
+                ControlAction.Z -> beginCalibrationZ()
+            }
+            HudPanelMode.AIM_PLAY -> when (action) {
+                ControlAction.PLAY -> startTargetedPlay(p, evaluateAim(p))
+                ControlAction.X -> beginTargetedX()
+                ControlAction.Z -> beginTargetedZ()
+            }
+            else -> Unit
+        }
+    }
+
     private fun computeLiveDot(p: MachineProfile?): Pair<Double?, Float?> {
         if (p == null || !p.isModelFitted()) return null to null
         if (panelMode != HudPanelMode.AIM_PLAY) return null to null
         val nowNanos = SystemClock.elapsedRealtimeNanos()
-        val seg = if (activeCameraView == CameraView.A) dotAnimCamA else dotAnimCamB
-        val u = if (seg != null && (roundPlayState == RoundPlayState.HOLDING_X ||
-                roundPlayState == RoundPlayState.GAP_XZ ||
-                roundPlayState == RoundPlayState.HOLDING_Z ||
-                roundPlayState == RoundPlayState.SETTLING)
-        ) {
-            TargetMath.animatedDotPosition(
-                seg.uStart, seg.uEnd, seg.startNanos, seg.endNanos, nowNanos, p.dotLagSec
-            )
-        } else {
-            TargetMath.predictU(p, activeCameraView, shotSxSec, if (shotSxSec > 0) 1 else 0, shotSySec, if (shotSySec > 0) 1 else 0)
-        }
+        val lagNanos = (p.dotLagSec * 1_000_000_000).toLong()
+        val segments = dotAnimations[activeCameraView].orEmpty()
+        val seg = segments.lastOrNull { it.startNanos + lagNanos <= nowNanos }
+        val u = if (seg != null) TargetMath.animatedDotPosition(
+            seg.uStart, seg.uEnd, seg.startNanos, seg.endNanos, nowNanos, p.dotLagSec
+        ) else segments.firstOrNull()?.uStart
         val y = when (activeCameraView) {
             CameraView.A -> p.lastTapYaPx ?: p.prizeTapAy
             CameraView.B -> p.lastTapYbPx ?: p.prizeTapBy
@@ -634,311 +757,241 @@ class OverlayService : Service(), HudView.Listener {
 
     private fun publishHudAndOverlayState() {
         publishOverlayOnly()
-
         val p = activeProfile
-        val visibleAnchors = p?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY, ButtonAnchor.CAMERA_SWITCH)
-        val placed = p?.placedAnchorCount() ?: 0
-        val total = visibleAnchors.size
         val readyAccess = accessibilityReady || PressEngine.isServiceReady()
-
-        val targeting: TargetingSolution? = if (p != null && p.isModelFitted()) {
-            TargetMath.solveTargeting(p, profileTaps)
+        val pinsReady = p != null && usableControlPins(p)
+        val targeting = if (p != null && pinsReady && aimReady && p.isModelFitted() && calTask == CalTask.IDLE &&
+            roundPlayState !in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B, RoundPlayState.SAVING)) {
+            armedShot ?: evaluateAim(p)
         } else null
-
-        val calScore = formatScoreSummary(p)
-        val calStepTitle = buildCalStepTitle()
-        val calTaskLabel = buildCalTaskLabel(p)
-        val calPrimary = buildCalPrimaryLabel(p)
-        val calSecondary = buildCalSecondaryLabel(p)
-        val timerText = buildRoundTimerText(p)
-
-        val (playPrimary, playSecondary) = buildPlayLabels(p, targeting)
-
-        val status = when {
-            editAnchorsMode -> "Drag buttons over game -> tap LOCK"
-            isPressing -> "Holding button…"
-            p?.requiredAnchorsPlaced() != true -> "Tap BUTTONS to place Action button"
-            !readyAccess -> "Enable Accessibility in App"
-            p.isModelFitted() -> "Calibrated · Tap AIM/PLAY to shoot"
-            else -> "Tap CALIBRATE for 5-step setup"
+        val currentTap = currentTapRequest()
+        val camera = cameraName(activeCameraView)
+        val prompt = when {
+            editAnchorsMode -> "Tap the game’s Play button, then lock the pin."
+            activeOutlier != null -> activeOutlier?.prompt
+            calTask == CalTask.CAMERA_SWITCH -> if (cameraReadyStartsX)
+                "Switch to Camera 1. Confirm when the game shows X."
+                else "Switch to ${cameraName(requestedCamera)}."
+            calTask == CalTask.CAMERA_SETTLE -> "Waiting for the camera…"
+            calTask == CalTask.REVIEW_CALIBRATION -> "Save your measurements to finish calibration."
+            manualHold?.stopRequested == true -> "Releasing the control…"
+            manualHold != null -> "Watch the claw. Tap Stop at the end of travel."
+            currentTap != null -> "${currentTap.camera?.let(::cameraName) ?: camera} · ${currentTap.prompt}"
+            calTask == CalTask.WAIT_PLAY -> "Tap Play when the game is ready."
+            calTask == CalTask.WAIT_X -> if (calibrationIsLive) "When the game shows X, start the hold."
+                else "When the game shows X, start the suggested hold."
+            calTask == CalTask.WAIT_Z -> if (calibrationIsLive) "When the game shows Z, start the hold."
+                else "When the game shows Z, start the suggested hold."
+            roundPlayState == RoundPlayState.WAIT_X -> if (targetedXCannotFit())
+                "Too little time for both holds. Finish or reset this game."
+                else "When X is ready, tap the game control."
+            roundPlayState == RoundPlayState.WAIT_Z -> if (targetedZCannotFit())
+                "Too little time for Z. Finish or reset this game."
+                else "When Z is ready, tap the same control."
+            panelMode == HudPanelMode.AIM_PLAY && p?.singleButtonMode == true &&
+                targeting?.allowed == true && roundPlayState == RoundPlayState.IDLE ->
+                "Tap the outlined game control to play."
+            roundPlayState == RoundPlayState.DRAG_DOT_A || roundPlayState == RoundPlayState.DRAG_DOT_B ->
+                "$camera · Align the dot with the claw."
+            calTask == CalTask.SAVING || busy -> "Saving measurements…"
+            calTask == CalTask.HOLD_X || roundPlayState == RoundPlayState.HOLDING_X -> "Holding X…"
+            calTask == CalTask.HOLD_Z || roundPlayState == RoundPlayState.HOLDING_Z -> "Holding Z…"
+            roundPlayState == RoundPlayState.STARTING -> "Pressing Play…"
+            roundPlayState == RoundPlayState.GAP_XZ -> "Waiting for Z…"
+            calTask == CalTask.SETTLE_X || calTask == CalTask.SETTLE_Z ||
+                roundPlayState == RoundPlayState.SETTLING -> "Waiting for the claw and video to settle…"
+            p?.requiredAnchorsPlaced() != true -> "Place the game control pin."
+            !pinsReady -> "A control pin is off-screen. Place it again for this screen."
+            !readyAccess -> "Enable the Accessibility service in the app."
+            panelMode == HudPanelMode.CALIBRATE && calibrationNotice != null -> calibrationNotice
+            panelMode == HudPanelMode.CALIBRATE && p.isModelFitted() -> "Calibration saved. You can aim now or refine it with another game."
+            panelMode == HudPanelMode.CALIBRATE -> "Hold X and Z to measure travel. Mark the claw in each camera when prompted."
+            p.isModelFitted() -> "Mark a prize in both cameras."
+            else -> "Calibrate in one game to start aiming."
         }
-
-        val activeCount = profileTaps.count { !it.dropped }
-        val covA = profileTaps.count { !it.dropped && it.camera == CameraView.A }
-        val covB = profileTaps.count { !it.dropped && it.camera == CameraView.B }
-
+        val calPrimary = when {
+            busy || activeOutlier != null -> null
+            calTask == CalTask.CAMERA_SWITCH -> if (cameraReadyStartsX) "Camera 1 ready · Hold X"
+                else "${cameraName(requestedCamera)} ready"
+            manualHold != null -> if (manualHold?.stopRequested == true) null else "Stop ${manualHold?.axis}"
+            calTask == CalTask.WAIT_PLAY -> "Play"
+            calTask == CalTask.WAIT_X -> "X ready · Hold"
+            calTask == CalTask.WAIT_Z -> "Z ready · Hold".takeUnless { zHoldCannotFit() }
+            calTask == CalTask.REVIEW_CALIBRATION -> "Save calibration"
+            calTask != CalTask.IDLE -> null
+            editAnchorsMode -> "Lock pin".takeIf { pinsReady }
+            !pinsReady -> "Place control"
+            p?.isModelFitted() == true -> "Aim & play"
+            else -> "Start calibration"
+        }
+        val playPrimary = when {
+            busy || activeOutlier != null -> null
+            calTask == CalTask.CAMERA_SWITCH -> "${cameraName(requestedCamera)} ready"
+            calTask != CalTask.IDLE -> null
+            roundPlayState == RoundPlayState.WAIT_X -> "Hold X once"
+                .takeIf { p?.singleButtonMode == false && !targetedXCannotFit() }
+            roundPlayState in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B) -> "Confirm claw position"
+            roundPlayState != RoundPlayState.IDLE -> null
+            !pinsReady -> "Place control"
+            p?.isModelFitted() != true -> "Calibrate"
+            targeting?.allowed == true -> "Press Play".takeIf { p.singleButtonMode == false }
+            targeting != null -> "Mark prize again"
+            else -> "Mark prize"
+        }
+        val score = p?.let { FitMath.verifiedScore(profileTaps, it) }
+        val quality = when {
+            score != null -> String.format(Locale.US, "%.1f/10 · %s", score,
+                p.wobbleSigmaPx?.let { String.format(Locale.US, "±%.0f px", it) } ?: "wobble unmeasured")
+            p?.isModelFitted() == true -> "Score pending"
+            else -> null
+        }
+        val motionLabel = when {
+            manualHold != null -> null
+            calTask == CalTask.HOLD_X || roundPlayState == RoundPlayState.HOLDING_X -> "Moving X"
+            calTask == CalTask.HOLD_Z || roundPlayState == RoundPlayState.HOLDING_Z -> "Moving Z"
+            calTask == CalTask.PRESSING_PLAY || roundPlayState == RoundPlayState.STARTING -> "Starting"
+            calTask == CalTask.SETTLE_X || calTask == CalTask.SETTLE_Z ||
+                roundPlayState == RoundPlayState.SETTLING || roundPlayState == RoundPlayState.GAP_XZ -> "Settling"
+            else -> null
+        }
+        val aimStatus = targeting?.let {
+            when {
+                it.issue in listOf(AimIssue.TRAVEL_LIMIT, AimIssue.NEED_LONGER_HOLD, AimIssue.SHORT_HOLD) -> AimStatus.OUT_OF_REACH
+                !it.allowed -> AimStatus.BLOCKED
+                it.warning != null || p?.modelProvisional != false || recentMisses.isEmpty() -> AimStatus.ESTIMATE
+                else -> AimStatus.READY
+            }
+        }
+        val aimRecoveryLabel = if (roundPlayState == RoundPlayState.IDLE) when (targeting?.issue) {
+            AimIssue.NEED_LONGER_HOLD -> "Calibrate longer"
+            AimIssue.CAMERAS, AimIssue.CALIBRATE -> "Open calibration"
+            else -> null
+        } else null
+        applyHudLayout(latestSettings, motionLabel)
         HudStateHolder.update {
             HudState(
                 profileName = p?.name ?: "Default",
                 singleButtonMode = p?.singleButtonMode ?: true,
-                placedAnchors = placed,
-                totalAnchors = total,
-                visibleAnchors = visibleAnchors,
+                placedAnchors = p?.placedAnchorCount() ?: 0,
+                totalAnchors = p?.visibleAnchors()?.size ?: 1,
+                visibleAnchors = p?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY),
                 panelMode = panelMode,
                 editAnchorsMode = editAnchorsMode,
                 anchorsVisible = anchorsVisible,
                 accessibilityReady = readyAccess,
                 isPressing = isPressing,
-                testHoldSec = p?.pressTestHoldSec ?: 1.0,
                 lastPressSummary = latestPress?.shortSummary(),
-                lastPressWithinTarget = latestPress?.let { rec ->
-                    if (rec.failureReason != null) null else rec.withinTarget
-                },
-                calStepIndex = calStepIndex,
-                calStepTitle = calStepTitle,
-                calTaskLabel = calTaskLabel,
-                calCoverageText = if (activeCount > 0) CalibrationSchedule.dataCoverageSummary(profileTaps) else null,
-                calScoreText = calScore,
-                calRoundTimerText = timerText,
+                lastPressWithinTarget = latestPress?.takeIf { it.failureReason == null }?.withinTarget,
+                calTaskLabel = prompt,
+                calibrationProgress = calibrationProgress(),
+                calibrationWarning = if (zHoldCannotFit()) "Too little time for Z. Start a fresh game." else null,
+                motionLabel = motionLabel,
+                calibrationStop = manualHold?.stopRequested == false,
+                calScoreText = quality,
+                calRoundTimerText = remainingRoundSec()?.let { String.format(Locale.US, "%.0fs remaining", it.coerceAtLeast(0.0)) },
                 calPrimaryLabel = calPrimary,
-                calSecondaryLabel = calSecondary,
-                calStopOnDown = calTask == CalTask.TMAX_X_HOLDING || calTask == CalTask.TMAX_Y_HOLDING,
-                calShowCancel = calTask != CalTask.IDLE,
+                calSecondaryLabel = when {
+                    canRedoCalibrationMark() -> "Redo last mark"
+                    calTask == CalTask.IDLE && !busy && p?.isModelFitted() == true -> "Refine calibration"
+                    else -> null
+                },
+                calShowCancel = roundInProgress() || editAnchorsMode,
                 overlayPassThrough = overlayPassThrough,
                 calOutlierPrompt = activeOutlier?.prompt,
-                calCanFitNow = covA >= 6 && covB >= 6,
                 activeCameraView = activeCameraView,
-                prizeCamAReady = p?.prizeTapAx != null,
-                prizeCamBReady = p?.prizeTapBx != null,
                 modelFitted = p?.isModelFitted() == true,
                 targetTxSec = targeting?.txSec,
                 targetTySec = targeting?.tySec,
                 targetBlockingError = targeting?.blockingError,
-                targetWarning = targeting?.warning,
+                targetWarning = targeting?.warning ?: "Limited calibration · confirm the claw after the shot."
+                    .takeIf { aimStatus == AimStatus.ESTIMATE },
+                aimStatus = aimStatus,
+                targetNextStep = targeting?.nextStep,
+                aimRecoveryLabel = aimRecoveryLabel,
+                shotHistory = recentMisses.takeIf { it.isNotEmpty() && !roundInProgress() }
+                    ?.joinToString(prefix = "Recent misses (px) · ", separator = " → ") {
+                        String.format(Locale.US, "%.1f", it)
+                    },
+                learningNote = learningNote.takeIf { !roundInProgress() },
                 roundPlayState = roundPlayState,
+                playPrompt = prompt,
                 playPrimaryLabel = playPrimary,
-                playSecondaryLabel = playSecondary,
-                canUndoCorrection = lastCorrectionTapIds.isNotEmpty(),
-                coverageGridText = TargetMath.formatCoverageGrid(p?.coverageMask ?: 0),
+                playSecondaryLabel = when {
+                    busy || activeOutlier != null -> null
+                    roundPlayState in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B) -> "Skip view"
+                    !roundInProgress() && lastCorrectionRows().isNotEmpty() -> "Undo last fix"
+                    else -> null
+                },
                 dotLagSec = p?.dotLagSec ?: 0.0,
-                statusText = status
+                statusText = prompt ?: ""
             )
         }
     }
 
-    private fun buildPlayLabels(p: MachineProfile?, targeting: TargetingSolution?): Pair<String?, String?> {
-        if (p == null) return null to null
-        if (calTask == CalTask.AIM_SWITCH_TO_B) {
-            return "CAM 2 READY" to "CANCEL"
-        }
-        return when (roundPlayState) {
-            RoundPlayState.IDLE -> when {
-                !p.isModelFitted() -> "GO TO CALIBRATE" to null
-                p.prizeTapAx == null || p.prizeTapBx == null -> "MARK PRIZE (CAM 1 & 2)" to null
-                targeting == null || !targeting.allowed -> "RE-AIM PRIZE" to null
-                else -> "▶ TAP PLAY IN GAME" to "ALREADY AT GO (X)"
-            }
-            RoundPlayState.WAIT_GO -> {
-                val tx = targeting?.txSec ?: 0.0
-                val ty = targeting?.tySec ?: 0.0
-                String.format(Locale.US, "▶ GO — MOVE X %.2fs → Z %.2fs", tx, ty) to "RESET"
-            }
-            RoundPlayState.HOLDING_X -> "MOVING X…" to null
-            RoundPlayState.GAP_XZ -> "SWITCHING TO Z…" to null
-            RoundPlayState.HOLDING_Z -> "MOVING Z → DROP…" to null
-            RoundPlayState.SETTLING -> "SETTLING…" to "DRAG DOT NOW"
-            RoundPlayState.DRAG_DOT_A -> "SAVE CAM 1 DOT" to if (lastCorrectionTapIds.isNotEmpty()) "UNDO LAST" else "SKIP FIX"
-            RoundPlayState.SWITCH_DOT_B -> "CAM 2 READY" to "SKIP CAM 2"
-            RoundPlayState.DRAG_DOT_B -> "SAVE CAM 2 DOT" to if (lastCorrectionTapIds.isNotEmpty()) "UNDO LAST" else "SKIP FIX"
-        }
-    }
-
-    private fun formatScoreSummary(p: MachineProfile?): String? {
-        if (p == null) return null
-        val sigma = p.wobbleSigmaPx
-        val score = p.calibrationScore
-        return when {
-            score != null && sigma != null ->
-                String.format(Locale.US, "%.1f/10 ±%.0fpx", score, sigma)
-            score != null ->
-                String.format(Locale.US, "%.1f/10", score)
-            sigma != null ->
-                String.format(Locale.US, "±%.0fpx", sigma)
-            else -> null
-        }
-    }
-
-    private fun buildCalStepTitle(): String = when (calStepIndex) {
-        1 -> "STEP 1/5 · PLACE PLAY/X/Z & CAM"
-        2 -> "STEP 2/5 · SEE PRIZE IN BOTH CAMS"
-        3 -> "STEP 3/5 · WALL LIMITS (Tmax)"
-        4 -> "STEP 4/5 · CALIBRATION ROUNDS"
-        else -> "STEP 5/5 · WOBBLE & FIT"
-    }
-
-    private fun buildCalTaskLabel(p: MachineProfile?): String? {
-        if (calTask == CalTask.IDLE) {
-            return when (calStepIndex) {
-                1 -> if (editAnchorsMode) "Drag PLAY/X/Z & CAM onto game buttons"
-                else if (p?.requiredAnchorsPlaced() == true) "Buttons placed! Proceed to Step 2"
-                else "Place your 1 Action button (PLAY/X/Z)"
-                2 -> {
-                    val p1 = if (p?.prizeTapAx != null) "Cam1 ✓" else "Cam1 —"
-                    val p2 = if (p?.prizeTapBx != null) "Cam2 ✓" else "Cam2 —"
-                    val w = p?.prizeWidthPx?.let { "W=${it.roundToInt()}px" } ?: "W=—"
-                    "Show prize from each camera ($p1 · $p2 · $w)"
-                }
-                3 -> {
-                    val tx = p?.tmaxXSec?.let { "${ProfileRules.formatNumber(it)}s" } ?: "—"
-                    val tz = p?.tmaxYSec?.let { "${ProfileRules.formatNumber(it)}s" } ?: "—"
-                    "Wall limits: X=$tx · Z=$tz"
-                }
-                4 -> {
-                    val done = (calRoundIndex).coerceAtMost(3)
-                    "Run 3 quick X→Z rounds ($done/3 done)"
-                }
-                else -> {
-                    val covA = profileTaps.count { !it.dropped && it.camera == CameraView.A }
-                    val covB = profileTaps.count { !it.dropped && it.camera == CameraView.B }
-                    if (covA < 6 || covB < 6) {
-                        "Need >=6 taps/cam for Fit (Cam1:$covA/6, Cam2:$covB/6)"
-                    } else {
-                        val w = p?.wobbleSigmaPx?.let { "±${it.roundToInt()}px" } ?: "not run"
-                        "Wobble: $w · Score: ${formatScoreSummary(p) ?: "—"}"
-                    }
-                }
-            }
-        }
-        return when (calTask) {
-            CalTask.PRIZE_CAM_A_LEFT -> "CAM 1: Tap LEFT edge of prize"
-            CalTask.PRIZE_CAM_A_RIGHT -> "CAM 1: Tap RIGHT edge of prize"
-            CalTask.PRIZE_SWITCH_TO_B -> "Flip to CAM 2 (Side view)"
-            CalTask.PRIZE_CAM_B -> "CAM 2: Tap center of prize"
-            CalTask.AIM_CAM_A -> "CAM 1: Tap prize"
-            CalTask.AIM_SWITCH_TO_B -> "Flip to CAM 2"
-            CalTask.AIM_CAM_B -> "CAM 2: Tap prize"
-            CalTask.TMAX_X_WAIT_GO -> "1) Tap PLAY in game. 2) Tap [START X] (don't hold). 3) Tap [STOP] at wall."
-            CalTask.TMAX_X_HOLDING -> "HOLDING X… tap [STOP AT WALL] when claw touches right wall"
-            CalTask.TMAX_Y_WAIT_GO -> "Still in round? Tap [START Z]. New round? Tap [STEP X → Z]."
-            CalTask.TMAX_Y_STEP_X_HOLDING -> "Stepping X briefly to enter Z…"
-            CalTask.TMAX_Y_HOLDING -> "HOLDING Z… tap [STOP AT WALL] when claw touches back wall"
-            CalTask.ROUND_WAIT_GO -> String.format(
-                Locale.US, "Round %d/3 (X=%.1fs, Z=%.1fs): tap GO at X",
-                calRoundIndex + 1, roundTxSec, roundTySec
-            )
-            CalTask.ROUND_HOLD_X -> String.format(Locale.US, "Holding X %.1fs (release → Z)…", roundTxSec)
-            CalTask.ROUND_SETTLE_X -> "Settling after X… (tap claw next)"
-            CalTask.ROUND_TAP_X_A -> "CAM 1: Tap claw feature"
-            CalTask.ROUND_SWITCH_TO_B -> "Switching to CAM 2…"
-            CalTask.ROUND_TAP_X_B -> "CAM 2: Tap claw feature"
-            CalTask.ROUND_HOLD_Y -> String.format(Locale.US, "Holding Z %.1fs (release → drop)…", roundTySec)
-            CalTask.ROUND_SETTLE_Y -> "Settling after drop…"
-            CalTask.ROUND_TAP_Y_FIRST -> "CAM 2: Tap claw feature"
-            CalTask.ROUND_SWITCH_AFTER_Y -> "Switching back to CAM 1…"
-            CalTask.ROUND_TAP_Y_SECOND -> "CAM 1: Tap claw feature"
-            CalTask.WOBBLE_WAIT_GO -> "Wobble ${wobbleSamplesPx.size + 1}/$wobbleTargetCount: tap GO at X"
-            CalTask.WOBBLE_HOLD -> "Wobble holding ${p?.wobbleTestPressSec ?: 0.6}s…"
-            CalTask.WOBBLE_SETTLE -> "Wobble settling…"
-            CalTask.WOBBLE_TAP -> "CAM 1: Tap claw for wobble sample"
-            CalTask.MEASURE_CLAW_WIDTH_LEFT -> "Tap LEFT edge of claw"
-            CalTask.MEASURE_CLAW_WIDTH_RIGHT -> "Tap RIGHT edge of claw"
-            CalTask.MEASURE_PRIZE_WIDTH_LEFT -> "Tap LEFT edge of prize"
-            CalTask.MEASURE_PRIZE_WIDTH_RIGHT -> "Tap RIGHT edge of prize"
-            CalTask.IDLE -> null
-        }
-    }
-
-    private fun buildCalPrimaryLabel(p: MachineProfile?): String? {
-        if (calTask == CalTask.IDLE) {
-            return when (calStepIndex) {
-                1 -> if (editAnchorsMode) "✓ LOCK BUTTONS"
-                else if (p?.requiredAnchorsPlaced() == true) "NEXT: SEE PRIZE →"
-                else "PLACE ACTION BUTTON"
-                2 -> "🎯 MARK PRIZE (CAM 1 & 2)"
-                3 -> if (p?.tmaxXSec == null) "▶ MEASURE X WALL" else "▶ MEASURE Z WALL"
-                4 -> "▶ START ROUND ${(calRoundIndex % 3) + 1}"
-                else -> {
-                    val covA = profileTaps.count { !it.dropped && it.camera == CameraView.A }
-                    val covB = profileTaps.count { !it.dropped && it.camera == CameraView.B }
-                    when {
-                        covA < 6 || covB < 6 -> "▶ DO ANOTHER ROUND"
-                        p?.wobbleSigmaPx == null -> "▶ RUN WOBBLE (3×)"
-                        else -> "✓ RUN FIT & PLAY"
-                    }
-                }
-            }
-        }
-        return when (calTask) {
-            CalTask.PRIZE_SWITCH_TO_B, CalTask.ROUND_SWITCH_TO_B -> "CAM 2 READY"
-            CalTask.ROUND_SWITCH_AFTER_Y -> "CAM 1 READY"
-            CalTask.TMAX_X_WAIT_GO -> "▶ START X HOLD"
-            CalTask.TMAX_Y_WAIT_GO -> "▶ START Z HOLD"
-            CalTask.TMAX_X_HOLDING, CalTask.TMAX_Y_HOLDING -> "■ STOP AT WALL"
-            CalTask.ROUND_WAIT_GO, CalTask.WOBBLE_WAIT_GO -> "▶ GO (X READY)"
-            CalTask.ROUND_SETTLE_X, CalTask.ROUND_SETTLE_Y, CalTask.WOBBLE_SETTLE -> "TAP NOW"
-            else -> null
-        }
-    }
-
-    private fun buildCalSecondaryLabel(p: MachineProfile?): String? {
-        if (calTask == CalTask.IDLE) {
-            return when (calStepIndex) {
-                1 -> if (editAnchorsMode) null else if (p?.requiredAnchorsPlaced() == true) "EDIT PINS" else null
-                2 -> if (p?.prizeTapAx != null && p.prizeTapBx != null) "NEXT: WALLS →" else null
-                3 -> if (p?.tmaxXSec != null && p.tmaxYSec != null) "NEXT: ROUNDS →" else if (p?.tmaxXSec != null) "RE-DO X WALL" else null
-                4 -> "NEXT: FIT →"
-                else -> "RE-RUN WOBBLE"
-            }
-        }
-        return when (calTask) {
-            CalTask.TMAX_X_WAIT_GO, CalTask.ROUND_WAIT_GO, CalTask.WOBBLE_WAIT_GO -> "TAP PLAY FIRST"
-            CalTask.TMAX_Y_WAIT_GO -> "▶ STEP X → Z"
-            CalTask.PRIZE_CAM_A_LEFT, CalTask.PRIZE_CAM_A_RIGHT, CalTask.PRIZE_CAM_B,
-            CalTask.AIM_CAM_A, CalTask.AIM_CAM_B -> if (overlayPassThrough) null else "✋ TOUCH GAME"
-            else -> null
-        }
-    }
-
-    private fun buildRoundTimerText(p: MachineProfile?): String? {
-        val holdStart = stepHoldStartNanos
-        if (holdStart != null) {
-            val sec = (SystemClock.elapsedRealtimeNanos() - holdStart) / 1_000_000_000.0
-            return String.format(Locale.US, "Hold: %.1fs", sec)
-        }
-        val goStart = roundGoNanos ?: return null
-        val limit = p?.roundTimerSec ?: 30.0
-        val elapsed = (SystemClock.elapsedRealtimeNanos() - goStart) / 1_000_000_000.0
-        val rem = (limit - elapsed).coerceAtLeast(0.0)
-        return String.format(Locale.US, "Round: %.1fs", rem)
-    }
+    private fun cameraName(camera: CameraView): String = if (camera == CameraView.A) "Camera 1" else "Camera 2"
 
     // ---------- Settings & Sizing ----------
 
     private fun applySettings(s: HudSettings) {
+        hud?.applyStyle(s.opacityPercent, s.sizeOption)
+        applyHudLayout(s, HudStateHolder.state.value.motionLabel)
+    }
+
+    private fun landscape(): Boolean =
+        resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_LANDSCAPE
+
+    private fun applyHudLayout(s: HudSettings, motion: String?) {
         val view = hud ?: return
-        view.applyStyle(s.opacityPercent, s.sizeOption, s.minimised)
-
-        val sizeOptionChanged = lastAppliedSizeOption != null && lastAppliedSizeOption != s.sizeOption
-        lastAppliedSizeOption = s.sizeOption
-        val sizeIndex = s.sizeOption.coerceIn(0, 2)
-        val expandedW = if (s.widthPx > 0 && !sizeOptionChanged) s.widthPx else dp(HudTheme.SIZE_WIDTH_DP[sizeIndex])
-        hudParams.width = if (s.minimised) dp(HudTheme.BUBBLE_DP) else expandedW
-        hudParams.height = if (s.minimised) dp(HudTheme.BUBBLE_DP) else WindowManager.LayoutParams.WRAP_CONTENT
-
-        val posChanged = s.posX != lastAppliedPosX || s.posY != lastAppliedPosY
-        val minChanged = s.minimised != lastAppliedMinimised
-        if (s.posX >= 0 && s.posY >= 0 && (posChanged || minChanged || sizeOptionChanged)) {
-            hudParams.x = s.posX
-            hudParams.y = s.posY
+        if (motion == null) motionExpanded = false
+        val landscape = landscape()
+        val placement = if (landscape) s.landscape else s.portrait
+        val showPill = manualHold == null && (s.minimised || (motion != null && !motionExpanded))
+        val pillLabel = motion?.takeIf { showPill }
+        val changed = hudIsPill != showPill || hudPillLabel != pillLabel
+        if (dragMoved && !changed && lastLandscape == landscape) return
+        hudIsPill = showPill
+        hudPillLabel = pillLabel
+        view.showPill(showPill, pillLabel)
+        val screen = screenSize()
+        val panelWidth = (placement.widthPx.takeIf { it > 0 } ?: dp(HudTheme.SIZE_WIDTH_DP[s.sizeOption]))
+            .coerceAtMost(screen.x)
+        val pillWidth = dp(if (pillLabel == null) HudTheme.BUBBLE_DP else 104)
+        val width = if (showPill) pillWidth else panelWidth
+        val height = if (showPill) dp(if (pillLabel == null) HudTheme.BUBBLE_DP else 48)
+            else WindowManager.LayoutParams.WRAP_CONTENT
+        val needsPosition = changed || lastPlacement != placement || lastLandscape != landscape
+        lastPlacement = placement
+        lastLandscape = landscape
+        if (!needsPosition && hudParams.width == width && hudParams.height == height) return
+        hudParams.width = width
+        hudParams.height = height
+        if (needsPosition) {
+            val panelX = placement.x.takeIf { it >= 0 } ?: (screen.x - panelWidth - dp(12))
+            val panelY = placement.y.takeIf { it >= 0 } ?: dp(12)
+            if (showPill) {
+                val useLeft = placement.pillX.takeIf { it >= 0 }?.let { it < screen.x / 2 }
+                    ?: (panelX + panelWidth / 2 < screen.x / 2)
+                hudParams.x = if (useLeft) dp(8) else screen.x - pillWidth - dp(8)
+                hudParams.y = placement.pillY.takeIf { it >= 0 } ?: panelY
+            } else {
+                hudParams.x = panelX
+                hudParams.y = panelY
+            }
         }
-        lastAppliedPosX = s.posX
-        lastAppliedPosY = s.posY
-        lastAppliedMinimised = s.minimised
-
         keepInsideScreen()
         runCatching { windowManager.updateViewLayout(view, hudParams) }
     }
-
-    // ---------- HudView.Listener ----------
 
     override fun onGestureStart() {
         startX = hudParams.x
         startY = hudParams.y
         startW = hudParams.width
+        dragMoved = false
     }
 
     override fun onDrag(totalDx: Int, totalDy: Int) {
         val view = hud ?: return
+        dragMoved = true
         hudParams.x = startX + totalDx
         hudParams.y = startY + totalDy
         keepInsideScreen()
@@ -947,46 +1000,56 @@ class OverlayService : Service(), HudView.Listener {
 
     override fun onResize(totalDx: Int, totalDy: Int) {
         val view = hud ?: return
+        if (hudIsPill) return
+        dragMoved = true
         val screen = screenSize()
-        hudParams.width = (startW + totalDx).coerceIn(dp(HudTheme.MIN_WIDTH_DP), screen.x)
+        hudParams.width = (startW + totalDx).coerceIn(dp(HudTheme.MIN_WIDTH_DP).coerceAtMost(screen.x), screen.x)
         keepInsideScreen()
         windowManager.updateViewLayout(view, hudParams)
     }
 
     override fun onGestureEnd() {
-        val s = latestSettings
-        val w = if (s.minimised) s.widthPx else hudParams.width
-        serviceScope.launch { store.savePlacement(hudParams.x, hudParams.y, w, s.heightPx) }
+        if (!dragMoved) return
+        dragMoved = false
+        val landscape = landscape()
+        val pill = hudIsPill
+        if (pill) {
+            val width = screenSize().x
+            hudParams.x = if (hudParams.x + hudParams.width / 2 < width / 2) dp(8)
+                else width - hudParams.width - dp(8)
+            hud?.let { windowManager.updateViewLayout(it, hudParams) }
+        }
+        val x = hudParams.x
+        val y = hudParams.y
+        val w = hudParams.width
+        serviceScope.launch { store.savePlacement(landscape, pill, x, y, w) }
     }
 
     override fun onMinimise() {
+        motionExpanded = false
         serviceScope.launch { store.setMinimised(true) }
     }
 
     override fun onExpand() {
-        serviceScope.launch { store.setMinimised(false) }
+        motionExpanded = true
+        if (latestSettings.minimised) serviceScope.launch { store.setMinimised(false) }
+        else applySettings(latestSettings)
     }
 
     override fun onSelectPanelMode(mode: HudPanelMode) {
-        if (editAnchorsMode) {
-            editAnchorsMode = false
-        }
-        if (calTask != CalTask.IDLE) resetCalTask()
-        overlayPassThrough = false
+        if (busy) return
+        if (roundInProgress()) abortRound()
+        editAnchorsMode = false
         panelMode = mode
-        if (mode == HudPanelMode.CALIBRATE) {
-            activeProfile?.let { syncInitialWizardStep(it) }
+        if (mode == HudPanelMode.CALIBRATE || mode == HudPanelMode.AIM_PLAY) {
+            if (latestSettings.minimised) serviceScope.launch { store.setMinimised(false) }
         }
         publishHudAndOverlayState()
     }
 
     override fun onToggleEditAnchors() {
-        if (calTask != CalTask.IDLE) resetCalTask()
-        overlayPassThrough = false
+        if (roundInProgress()) return
         editAnchorsMode = !editAnchorsMode
-        if (editAnchorsMode) {
-            anchorsVisible = true
-        }
         publishHudAndOverlayState()
     }
 
@@ -1000,8 +1063,8 @@ class OverlayService : Service(), HudView.Listener {
     }
 
     override fun onTestPressAnchor(anchor: ButtonAnchor) {
-        if (editAnchorsMode) {
-            toast("Tap LOCK before running a press.")
+        if (roundInProgress() || editAnchorsMode || dispatchingControl || AppForegroundState.overlaySuspended.value) {
+            toast("Finish setup or the current round before testing a press.")
             return
         }
         val profile = activeProfile ?: return
@@ -1011,152 +1074,99 @@ class OverlayService : Service(), HudView.Listener {
             return
         }
         val durationMs = PressMath.secondsToMillis(profile.pressTestHoldSec)
-        val started = PressEngine.press(
-            context = this,
-            anchor = anchor,
-            point = point,
-            durationMs = durationMs,
-            targetToleranceMs = profile.pressAccuracyTargetMs
-        ) { record ->
-            handler.post {
-                if (record.withinTarget) SoundFx.play(SoundFx.Effect.CONFIRM)
-                else SoundFx.play(SoundFx.Effect.BACK)
-            }
-        }
-        if (!started && !PressEngine.isServiceReady()) {
-            toast("Enable Accessibility Service first.")
+        pressOnce(profile, anchor, durationMs) { record ->
+            SoundFx.play(if (record.withinTarget) SoundFx.Effect.CONFIRM else SoundFx.Effect.BACK)
         }
     }
 
-    // ---------- Calibration Wizard Actions ----------
-
-    override fun onCalJumpStep(stepIndex: Int) {
-        if (calTask != CalTask.IDLE) resetCalTask()
-        overlayPassThrough = false
-        editAnchorsMode = false
-        calStepIndex = stepIndex.coerceIn(1, 5)
-        if (calStepIndex == 5) {
-            val p = activeProfile
-            val covA = profileTaps.count { !it.dropped && it.camera == CameraView.A }
-            val covB = profileTaps.count { !it.dropped && it.camera == CameraView.B }
-            if (p != null && covA >= 6 && covB >= 6) {
-                reviewedOutlierTapIds.clear()
-                activeOutlier = null
-                runFitAndSave(p)
-            }
-        }
-        publishHudAndOverlayState()
-    }
+    // ---------- Calibration and play ----------
 
     override fun onCalPrimaryAction() {
-        if (expireTimedRoundIfNeeded()) return
         val p = activeProfile ?: return
-
-        if (calTask == CalTask.IDLE) {
-            when (calStepIndex) {
-                1 -> {
-                    if (editAnchorsMode) {
-                        editAnchorsMode = false
-                        if (p.requiredAnchorsPlaced()) calStepIndex = 2
-                    } else if (p.requiredAnchorsPlaced()) {
-                        calStepIndex = 2
-                    } else {
-                        editAnchorsMode = true
-                        anchorsVisible = true
-                    }
+        if (busy || activeOutlier != null || expireTimedRoundIfNeeded()) return
+        when (calTask) {
+            CalTask.IDLE -> when {
+                editAnchorsMode -> {
+                    editAnchorsMode = false
                     publishHudAndOverlayState()
                 }
-                2 -> startMarkPrizeInBothCameras(p, isCalibrationStep = true)
-                3 -> startStep3WallLimits(p, forceX = p.tmaxXSec == null)
-                4 -> startCalibrationRound(p)
-                5 -> {
-                    val covA = profileTaps.count { !it.dropped && it.camera == CameraView.A }
-                    val covB = profileTaps.count { !it.dropped && it.camera == CameraView.B }
-                    if (covA < 6 || covB < 6) {
-                        calStepIndex = 4
-                        startCalibrationRound(p)
-                    } else if (p.wobbleSigmaPx == null) {
-                        startWobbleFlow(p)
-                    } else {
-                        reviewedOutlierTapIds.clear()
-                        activeOutlier = null
-                        runFitAndSave(p, switchToPlayWhenDone = true)
-                    }
-                }
+                !usableControlPins(p) -> onToggleEditAnchors()
+                p.isModelFitted() -> onSelectPanelMode(HudPanelMode.AIM_PLAY)
+                else -> startCalibration(p)
             }
-            return
-        }
-
-        when (calTask) {
-            CalTask.TMAX_X_WAIT_GO -> startTmaxXHold(p)
-            CalTask.TMAX_Y_WAIT_GO -> startTmaxYHold(p, stepXFirst = false)
-            CalTask.TMAX_X_HOLDING, CalTask.TMAX_Y_HOLDING -> onCalStopWallHold()
-            CalTask.PRIZE_SWITCH_TO_B -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                activeCameraView = CameraView.B
-                calTask = CalTask.PRIZE_CAM_B
-                publishHudAndOverlayState()
-            }
-            CalTask.ROUND_WAIT_GO -> startRoundAfterGo(p)
-            CalTask.ROUND_SWITCH_TO_B -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                activeCameraView = CameraView.B
-                calTask = CalTask.ROUND_TAP_X_B
-                publishHudAndOverlayState()
-            }
-            CalTask.ROUND_SWITCH_AFTER_Y -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                activeCameraView = CameraView.A
-                calTask = CalTask.ROUND_TAP_Y_SECOND
-                publishHudAndOverlayState()
-            }
-            CalTask.WOBBLE_WAIT_GO -> startWobbleAfterGo(p)
-            CalTask.ROUND_SETTLE_X -> advanceImmediatelyFromSettle(CalTask.ROUND_TAP_X_A)
-            CalTask.ROUND_SETTLE_Y -> advanceImmediatelyFromSettle(CalTask.ROUND_TAP_Y_FIRST)
-            CalTask.WOBBLE_SETTLE -> advanceImmediatelyFromSettle(CalTask.WOBBLE_TAP)
+            CalTask.CAMERA_SWITCH -> confirmCamera()
+            CalTask.WAIT_PLAY -> startCalibrationPlay(roundProfile ?: p)
+            CalTask.WAIT_X -> beginCalibrationX()
+            CalTask.WAIT_Z -> beginCalibrationZ()
+            CalTask.HOLD_X, CalTask.HOLD_Z -> onStopCalibrationHold()
+            CalTask.REVIEW_CALIBRATION -> finishCalibration()
             else -> Unit
         }
     }
 
     override fun onCalSecondaryAction() {
         val p = activeProfile ?: return
-        if (calTask == CalTask.IDLE) {
-            when (calStepIndex) {
-                1 -> {
-                    editAnchorsMode = !editAnchorsMode
-                    if (editAnchorsMode) anchorsVisible = true
-                }
-                2 -> calStepIndex = 3
-                3 -> if (p.tmaxXSec != null && p.tmaxYSec != null) calStepIndex = 4 else startStep3WallLimits(p, forceX = true)
-                4 -> calStepIndex = 5
-                5 -> startWobbleFlow(p)
-            }
-            publishHudAndOverlayState()
-            return
-        }
+        if (canRedoCalibrationMark()) {
+            val last = lastCalibrationMark ?: return
+            val nx = if (roundSxSec > 0) 1 else 0
+            val nz = if (roundSySec > 0) 1 else 0
+            calibrationSamples.removeAll { it.camera == last.camera && it.nxCount == nx && it.nyCount == nz }
+            lastCalibrationMark = null
+            requestCamera(last.camera) { calTask = last.task }
+        } else if (!roundInProgress()) startCalibration(p, live = false)
+    }
 
-        when (calTask) {
-            CalTask.TMAX_X_WAIT_GO, CalTask.ROUND_WAIT_GO, CalTask.WOBBLE_WAIT_GO -> pressPlayButtonOnce(p)
-            CalTask.TMAX_Y_WAIT_GO -> startTmaxYHold(p, stepXFirst = true)
-            CalTask.PRIZE_CAM_A_LEFT, CalTask.PRIZE_CAM_A_RIGHT, CalTask.PRIZE_CAM_B,
-            CalTask.AIM_CAM_A, CalTask.AIM_CAM_B -> {
-                overlayPassThrough = true
-                toast("Tap game freely — tap BACK TO TAP on HUD when ready")
-                publishHudAndOverlayState()
+    override fun onAimRecovery() {
+        val p = activeProfile ?: return
+        if (roundInProgress()) return
+        val target = evaluateAim(p)
+        val plan = if (target.issue == AimIssue.NEED_LONGER_HOLD)
+            CalibrationSchedule.suggest(p, profileTaps, target.extendX, target.extendZ) else null
+        onSelectPanelMode(HudPanelMode.CALIBRATE)
+        when (target.issue) {
+            AimIssue.NEED_LONGER_HOLD -> {
+                if (plan != null) startCalibration(p, live = false, requestedPlan = plan)
+                else toast("Choose a nearer prize or edit the safe hold lengths in Profiles.")
             }
+            AimIssue.CAMERAS, AimIssue.CALIBRATE -> startCalibration(p)
             else -> Unit
         }
     }
 
-    override fun onCalStopWallHold() {
-        if ((calTask == CalTask.TMAX_X_HOLDING || calTask == CalTask.TMAX_Y_HOLDING) && pendingTaskRunnable != null) {
-            resetCalTask("Hold stopped before starting")
-            return
-        }
-        val safeX = hudParams.x + (hudParams.width.coerceAtLeast(dp(120)) / 2f)
-        val safeY = hudParams.y + dp(18).toFloat()
-        PressEngine.stopContinuousHold(safeX, safeY)
+    private fun evaluateAim(p: MachineProfile): TargetingSolution {
+        val result = TargetMath.solveTargeting(p, profileTaps)
+        val x = result.txSec ?: return result
+        val z = result.tySec ?: return result
+        return if (result.allowed && targetedHoldBudget(p, x, z) > p.roundTimerSec) {
+            result.copy(allowed = false, issue = AimIssue.TIMER, warning = null,
+                blockingError = "The holds exceed the round timer.", nextStep = "Choose a nearer prize.")
+        } else result
     }
+
+    private fun targetedHoldBudget(p: MachineProfile, x: Double, z: Double): Double {
+        val axisTime = (PressMath.secondsToMillis(x) + PressMath.secondsToMillis(z) + 2 * PRESS_DISPATCH_MS) / 1000.0
+        val drop = if (p.singleButtonMode) 0.0 else p.settleBeforeDropSec + (PLAY_TAP_MS + PRESS_DISPATCH_MS) / 1000.0
+        return axisTime + p.axisGapSec + drop
+    }
+
+    private fun calibrationProgress(): String? {
+        if (panelMode != HudPanelMode.CALIBRATE || roundProfile == null) return null
+        val home = calibrationSamples.count { it.nxCount == 0 }
+        val x = calibrationSamples.count { it.nxCount == 1 && it.nyCount == 0 }
+        val z = calibrationSamples.count { it.nyCount == 1 }
+        val marks = if (addedHomeMarks) "Start $home/2 · X $x/2 · Z $z/2" else "X $x/2 · Z $z/2"
+        return if (!calibrationIsLive && calTask in listOf(CalTask.WAIT_PLAY, CalTask.CAMERA_SWITCH) && x + z == 0)
+            String.format(Locale.US, "Suggested X %.2fs · Z %.2fs", roundTxSec, roundTySec)
+        else marks
+    }
+
+    private fun canRedoCalibrationMark(): Boolean {
+        if (busy || lastCalibrationMark == null || manualHold != null) return false
+        if (calTask == CalTask.CAMERA_SWITCH && remainingRoundSec()?.let { it <= 0 } == true) return false
+        return calTask in listOf(CalTask.CAMERA_SWITCH, CalTask.WAIT_X, CalTask.WAIT_Z, CalTask.REVIEW_CALIBRATION)
+    }
+
+    override fun onCalCancelTask() = onSelectPanelMode(HudPanelMode.COMPACT)
 
     override fun onResumeTapCatch() {
         overlayPassThrough = false
@@ -1164,1044 +1174,852 @@ class OverlayService : Service(), HudView.Listener {
     }
 
     private fun handleQuickFlipCamera() {
-        val p = activeProfile ?: return
-        val camPoint = p.anchorPoint(ButtonAnchor.CAMERA_SWITCH)
-        if (camPoint != null && PressEngine.isServiceReady()) {
-            PressEngine.press(this, ButtonAnchor.CAMERA_SWITCH, camPoint, CAM_TAP_MS, p.pressAccuracyTargetMs) {
-                handler.post {
-                    activeCameraView = if (activeCameraView == CameraView.A) CameraView.B else CameraView.A
-                    toast("Camera flipped!")
-                    publishHudAndOverlayState()
-                }
-            }
-        } else {
-            overlayPassThrough = true
-            toast("CAM pin not placed — tap game camera button, then BACK TO TAP")
-            publishHudAndOverlayState()
-        }
+        // Manual camera confirmation keeps the recorded view aligned with the actual game.
+        toast("Finish this measurement before switching cameras.")
     }
-
-    override fun onCalOutlierDecision(drop: Boolean) {
-        val outlier = activeOutlier ?: return
-        val p = activeProfile ?: return
-        activeOutlier = null
-        if (drop) {
-            DebugLogStore.info(this, "CAL_OUTLIER", "drop tapId=${outlier.tapId}")
-            serviceScope.launch {
-                Profiles.get(this@OverlayService).setTapDropped(outlier.tapId, true)
-                reviewedOutlierTapIds += outlier.tapId
-                runFitAndSave(p)
-            }
-        } else {
-            DebugLogStore.info(this, "CAL_OUTLIER", "keep tapId=${outlier.tapId}")
-            reviewedOutlierTapIds += outlier.tapId
-            runFitAndSave(p)
-        }
-    }
-
-    override fun onCalCancelTask() {
-        onCalStopWallHold()
-        if (calTask != CalTask.IDLE) {
-            resetCalTask("STOPPED")
-        } else {
-            overlayPassThrough = false
-            panelMode = HudPanelMode.COMPACT
-            publishHudAndOverlayState()
-        }
-    }
-
-    // ---------- Aim & Play Actions ----------
 
     override fun onPlayPrimaryAction() {
         val p = activeProfile ?: return
-        if (calTask == CalTask.AIM_SWITCH_TO_B) {
-            pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-            activeCameraView = CameraView.B
-            calTask = CalTask.AIM_CAM_B
-            publishHudAndOverlayState()
-            return
+        if (busy || activeOutlier != null) return
+        when {
+            calTask == CalTask.CAMERA_SWITCH -> confirmCamera()
+            calTask != CalTask.IDLE -> Unit
+            roundPlayState == RoundPlayState.WAIT_X -> if (!p.singleButtonMode) beginTargetedX()
+            roundPlayState in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B) -> saveDragDotFix()
+            roundPlayState != RoundPlayState.IDLE -> Unit
+            !usableControlPins(p) -> {
+                onSelectPanelMode(HudPanelMode.CALIBRATE)
+                onToggleEditAnchors()
+            }
+            !p.isModelFitted() -> onSelectPanelMode(HudPanelMode.CALIBRATE)
+            else -> {
+                val target = evaluateAim(p)
+                if (!aimReady || !target.allowed) {
+                    startAim(p)
+                    return
+                }
+                if (!p.singleButtonMode) startTargetedPlay(p, target)
+            }
         }
-        when (roundPlayState) {
-            RoundPlayState.IDLE -> {
-                if (!p.isModelFitted()) {
-                    panelMode = HudPanelMode.CALIBRATE
-                    syncInitialWizardStep(p)
-                    publishHudAndOverlayState()
-                    return
-                }
-                val sol = TargetMath.solveTargeting(p, profileTaps)
-                if (p.prizeTapAx == null || p.prizeTapBx == null || !sol.allowed) {
-                    startMarkPrizeInBothCameras(p, isCalibrationStep = false)
-                    return
-                }
-                if (!ensureReadyForAutoPress(p)) return
-                pressPlayButtonOnce(p) {
-                    roundPlayState = RoundPlayState.WAIT_GO
-                    publishHudAndOverlayState()
-                }
-            }
-            RoundPlayState.WAIT_GO -> executeTargetedMove(p)
-            RoundPlayState.SETTLING -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                enterDragDotForCamera(CameraView.A)
-            }
-            RoundPlayState.DRAG_DOT_A -> saveDragDotFix()
-            RoundPlayState.SWITCH_DOT_B -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                enterDragDotForCamera(CameraView.B)
-            }
-            RoundPlayState.DRAG_DOT_B -> saveDragDotFix()
-            else -> Unit
+    }
+
+    private fun startTargetedPlay(p: MachineProfile, target: TargetingSolution) {
+        if (!target.allowed) return
+        if (!ensureReadyForPress(p)) return
+        newRound(p)
+        armedShot = target
+        roundPlayState = RoundPlayState.STARTING
+        publishHudAndOverlayState()
+        pressPlay(p) {
+            startRoundTimer()
+            roundPlayState = RoundPlayState.WAIT_X
+            publishHudAndOverlayState()
         }
     }
 
     override fun onPlaySecondaryAction() {
-        val p = activeProfile ?: return
-        if (calTask == CalTask.AIM_SWITCH_TO_B) {
-            resetCalTask()
-            return
-        }
-        when (roundPlayState) {
-            RoundPlayState.IDLE -> {
-                if (p.isModelFitted() && p.prizeTapAx != null && p.prizeTapBx != null) {
-                    roundPlayState = RoundPlayState.WAIT_GO
-                    publishHudAndOverlayState()
-                }
-            }
-            RoundPlayState.WAIT_GO -> {
-                roundPlayState = RoundPlayState.IDLE
-                publishHudAndOverlayState()
-            }
-            RoundPlayState.SETTLING -> {
-                pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-                enterDragDotForCamera(CameraView.A)
-            }
-            RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B -> {
-                if (lastCorrectionTapIds.isNotEmpty()) undoLastCorrection()
-                else advanceAfterDragDot(saved = false)
-            }
-            RoundPlayState.SWITCH_DOT_B -> {
-                roundPlayState = RoundPlayState.IDLE
-                publishHudAndOverlayState()
-            }
-            else -> Unit
+        if (activeOutlier != null || busy) return
+        if (roundPlayState in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B)) {
+            advanceAfterDragDot()
+        } else if (!roundInProgress()) {
+            undoLastCorrection()
         }
     }
 
     override fun onReAimPrize() {
-        val p = activeProfile ?: return
-        startMarkPrizeInBothCameras(p, isCalibrationStep = false)
-    }
-
-    override fun onToggleActiveCamera() {
-        activeCameraView = if (activeCameraView == CameraView.A) CameraView.B else CameraView.A
-        publishHudAndOverlayState()
+        if (!roundInProgress()) activeProfile?.takeIf { it.isModelFitted() }?.let(::startAim)
     }
 
     override fun onDotLagChanged(lagSec: Double) {
         val p = activeProfile ?: return
-        val clamped = lagSec.coerceIn(0.0, 2.0)
+        if (roundInProgress()) return
         serviceScope.launch {
-            val updated = p.copy(dotLagSec = clamped)
-            if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) {
-                activeProfile = updated
-            }
-            publishHudAndOverlayState()
+            val repo = Profiles.get(this@OverlayService)
+            val latest = repo.getProfile(p.id) ?: return@launch
+            repo.update(latest.copy(dotLagSec = lagSec.coerceIn(0.0, 2.0)))
         }
     }
 
-    // ---------- Calibration Step Helpers ----------
-
-    private fun startMarkPrizeInBothCameras(p: MachineProfile, isCalibrationStep: Boolean) {
-        resetCalTask()
-        activeCameraView = CameraView.A
-        widthFirstEdgeU = null
-        prizeFirstEdgeY = null
-        calTask = if (isCalibrationStep || p.prizeWidthPx == null) {
-            CalTask.PRIZE_CAM_A_LEFT
-        } else {
-            CalTask.AIM_CAM_A
-        }
-        publishHudAndOverlayState()
-    }
-
-    private fun startStep3WallLimits(p: MachineProfile, forceX: Boolean) {
-        if (!ensureReadyForAutoPress(p)) return
-        resetCalTask()
-        calTask = if (forceX || p.tmaxXSec == null) CalTask.TMAX_X_WAIT_GO else CalTask.TMAX_Y_WAIT_GO
-        publishHudAndOverlayState()
-    }
-
-    private fun startCalibrationRound(p: MachineProfile) {
-        if (!ensureReadyForAutoPress(p)) return
-        resetCalTask()
-        val pairs = CalibrationSchedule.buildPairs(p)
-        val pair = pairs[calRoundIndex % pairs.size]
-        roundTxSec = pair.first
-        roundTySec = pair.second
+    private fun newRound(p: MachineProfile) {
+        resetRound()
         activeRoundId = System.currentTimeMillis()
-        roundSxSec = 0.0
-        roundSySec = 0.0
-        roundNx = 0
-        roundNy = 0
-        activeCameraView = CameraView.A
-        calTask = CalTask.ROUND_WAIT_GO
+        roundProfile = p
+    }
+
+    private fun requestCamera(camera: CameraView, startsX: Boolean = false, next: () -> Unit) {
+        requestedCamera = camera
+        cameraReadyStartsX = startsX
+        afterCameraSwitch = next
+        calTask = CalTask.CAMERA_SWITCH
         publishHudAndOverlayState()
     }
 
-    private fun startWobbleFlow(p: MachineProfile) {
-        if (!ensureReadyForAutoPress(p)) return
-        resetCalTask()
-        wobbleSamplesPx.clear()
-        wobbleTargetCount = p.wobbleTestCount
-        activeCameraView = CameraView.A
-        calTask = CalTask.WOBBLE_WAIT_GO
+    private fun confirmCamera() {
+        val next = afterCameraSwitch ?: return
+        afterCameraSwitch = null
+        cameraReadyStartsX = false
+        activeCameraView = requestedCamera
+        calTask = CalTask.CAMERA_SETTLE
         publishHudAndOverlayState()
-    }
-
-    private fun pressPlayButtonOnce(p: MachineProfile, onDone: (() -> Unit)? = null) {
-        val playAnchor = p.anchorPoint(ButtonAnchor.PLAY)
-        if (playAnchor == null) {
-            toast("Place the PLAY/X/Z button first.")
-            return
-        }
-        PressEngine.press(this, ButtonAnchor.PLAY, playAnchor, PLAY_TAP_MS, p.pressAccuracyTargetMs) { rec ->
-            handler.post {
-                if (rec.cancelled || rec.failureReason != null) {
-                    toast("Failed to press Play")
-                } else {
-                    SoundFx.play(SoundFx.Effect.NEXT)
-                    onDone?.invoke()
-                }
-            }
-        }
-    }
-
-    private fun switchToCamera(target: CameraView, p: MachineProfile, nextTask: CalTask) {
-        activeCameraView = target
-        val camPoint = p.anchorPoint(ButtonAnchor.CAMERA_SWITCH)
-        val waitTask = when {
-            nextTask == CalTask.PRIZE_CAM_B -> CalTask.PRIZE_SWITCH_TO_B
-            nextTask == CalTask.AIM_CAM_B -> CalTask.AIM_SWITCH_TO_B
-            nextTask == CalTask.ROUND_TAP_X_B -> CalTask.ROUND_SWITCH_TO_B
-            nextTask == CalTask.ROUND_TAP_Y_SECOND -> CalTask.ROUND_SWITCH_AFTER_Y
-            else -> nextTask
-        }
-        if (camPoint != null && PressEngine.isServiceReady()) {
-            calTask = waitTask
-            publishHudAndOverlayState()
-            PressEngine.press(this, ButtonAnchor.CAMERA_SWITCH, camPoint, CAM_TAP_MS, p.pressAccuracyTargetMs) { rec ->
-                handler.post {
-                    if (rec.cancelled || rec.failureReason != null) {
-                        publishHudAndOverlayState()
-                        return@post
-                    }
-                    scheduleAfter(PressMath.secondsToMillis(p.cameraSwitchWaitSec)) {
-                        if (calTask == waitTask) {
-                            calTask = nextTask
-                            SoundFx.play(SoundFx.Effect.NEXT)
-                            publishHudAndOverlayState()
-                        }
-                    }
-                }
-            }
-        } else {
-            calTask = waitTask
+        val p = roundProfile ?: activeProfile ?: return abortRound()
+        scheduleAfter(p.cameraSwitchWaitSec) {
+            calTask = CalTask.IDLE
+            next()
             publishHudAndOverlayState()
         }
     }
 
-    private fun startTmaxXHold(p: MachineProfile) {
-        val anchor = CalibrationSchedule.xAnchor(p) ?: return toast("Place PLAY/X/Z button first.")
-        val point = p.anchorPoint(anchor) ?: return
-        calTask = CalTask.TMAX_X_HOLDING
-        stepHoldStartNanos = SystemClock.elapsedRealtimeNanos()
-        handler.post(roundTimerTick)
-        publishHudAndOverlayState()
-
-        // Slight delay ensures physical finger lift completes before Accessibility hold starts.
-        scheduleAfter(80L) {
-            if (calTask != CalTask.TMAX_X_HOLDING) return@scheduleAfter
-            stepHoldStartNanos = SystemClock.elapsedRealtimeNanos()
-            val started = PressEngine.startContinuousHold(this, anchor, point) { elapsedSec, cancelled ->
-                handler.post {
-                    stepHoldStartNanos = null
-                    if (cancelled && elapsedSec < 0.35) {
-                        resetCalTask("Hold didn't start — tap START X (don't hold finger down)")
-                        return@post
-                    }
-                    val tmax = FitMath.computeTmax(elapsedSec, p.humanStopReactionSec)
-                    if (tmax == null) {
-                        resetCalTask("Hold too short (${String.format(Locale.US, "%.2fs", elapsedSec)}) — wait until wall")
-                        return@post
-                    }
-                    serviceScope.launch {
-                        val repo = Profiles.get(this@OverlayService)
-                        val updated = (activeProfile ?: p).copy(tmaxXSec = tmax)
-                        if (repo.update(updated) is ProfileResult.Ok) activeProfile = updated
-                        DebugLogStore.info(
-                            this@OverlayService, "TMAX_X",
-                            String.format(Locale.US, "elapsed=%.3fs Tmax_x=%.3fs", elapsedSec, tmax)
-                        )
-                        calTask = if (updated.tmaxYSec == null) CalTask.TMAX_Y_WAIT_GO else {
-                            calStepIndex = 4
-                            CalTask.IDLE
-                        }
-                        SoundFx.play(SoundFx.Effect.SPARKLE)
-                        toast(String.format(Locale.US, "X Wall Tmax = %.2fs", tmax))
-                        publishHudAndOverlayState()
-                    }
-                }
-            }
-            if (!started) resetCalTask("FAILED TO START HOLD")
-        }
-    }
-
-    private fun startTmaxYHold(p: MachineProfile, stepXFirst: Boolean) {
-        val xAnchor = CalibrationSchedule.xAnchor(p) ?: return toast("Place PLAY/X/Z button first.")
-        val xPoint = p.anchorPoint(xAnchor) ?: return
-        val yAnchor = CalibrationSchedule.yAnchor(p) ?: return toast("Place PLAY/X/Z button first.")
-        val yPoint = p.anchorPoint(yAnchor) ?: return
-
-        if (!stepXFirst) {
-            beginContinuousZHold(p, yAnchor, yPoint)
+    private fun startCalibration(
+        p: MachineProfile,
+        live: Boolean = true,
+        requestedPlan: CalibrationPlan? = null
+    ) {
+        if (!ensureReadyForPress(p)) return
+        val plan = if (live) null else requestedPlan ?: nextCalibration
+        if (!live && plan == null) {
+            toast("No suggested hold fits the travel limits and round timer.")
             return
         }
-
-        calTask = CalTask.TMAX_Y_STEP_X_HOLDING
+        newRound(p)
+        aimReady = false
+        calibrationNotice = null
+        calibrationIsLive = live
+        roundTxSec = plan?.xSec ?: 0.0
+        roundTySec = plan?.zSec ?: 0.0
+        // Start from the displayed front camera. Changing views is only needed for a measurement.
+        activeCameraView = CameraView.A
+        calTask = CalTask.WAIT_PLAY
         publishHudAndOverlayState()
-
-        val stepXMs = PressMath.secondsToMillis(TMAX_STEP_X_SEC)
-        val ok = PressEngine.press(this, xAnchor, xPoint, stepXMs, p.pressAccuracyTargetMs) { rec ->
-            handler.post axisStepCallback@{
-                if (rec.cancelled || rec.failureReason != null) {
-                    resetCalTask("Tmax Z X-STEP FAILED")
-                    return@axisStepCallback
-                }
-                scheduleAfter(PressMath.secondsToMillis(p.axisGapSec)) {
-                    val latest = activeProfile ?: p
-                    beginContinuousZHold(latest, yAnchor, yPoint)
-                }
-            }
-        }
-        if (!ok) resetCalTask("ACCESSIBILITY NOT READY")
     }
 
-    private fun beginContinuousZHold(p: MachineProfile, yAnchor: ButtonAnchor, yPoint: AnchorPoint) {
-        calTask = CalTask.TMAX_Y_HOLDING
-        stepHoldStartNanos = SystemClock.elapsedRealtimeNanos()
-        handler.post(roundTimerTick)
+    private fun startCalibrationPlay(p: MachineProfile) {
+        calTask = CalTask.PRESSING_PLAY
         publishHudAndOverlayState()
+        pressPlay(p) {
+            startRoundTimer()
+            val hasHome = CameraView.entries.all { camera ->
+                profileTaps.any { !it.dropped && it.camera == camera && it.nxCount == 0 && it.nyCount == 0 }
+            }
+            addedHomeMarks = !hasHome
+            if (!hasHome) requestCamera(CameraView.A) { calTask = CalTask.HOME_A }
+            else {
+                calTask = CalTask.WAIT_X
+                publishHudAndOverlayState()
+            }
+        }
+    }
 
-        scheduleAfter(80L) {
-            if (calTask != CalTask.TMAX_Y_HOLDING) return@scheduleAfter
-            stepHoldStartNanos = SystemClock.elapsedRealtimeNanos()
-            val startedZ = PressEngine.startContinuousHold(this, yAnchor, yPoint) { elapsedSec, cancelled ->
-                handler.post zHoldCallback@{
-                    stepHoldStartNanos = null
-                    if (cancelled && elapsedSec < 0.35) {
-                        resetCalTask("Hold didn't start — tap START Z (don't hold finger down)")
-                        return@zHoldCallback
+    private fun beginCalibrationX() {
+        val p = roundProfile ?: return
+        lastCalibrationMark = null
+        calTask = CalTask.HOLD_X
+        if (calibrationIsLive) startManualCalibrationHold(p, Axis.X)
+        else {
+            publishHudAndOverlayState()
+            moveAxis(p, Axis.X, roundTxSec) { captureAfterX(p) }
+        }
+    }
+
+    private fun captureAfterX(p: MachineProfile) {
+        calTask = CalTask.SETTLE_X
+        publishHudAndOverlayState()
+        scheduleAfter(maxOf(p.waitBeforeTapSec, p.axisGapSec)) {
+            if (activeCameraView == CameraView.A) {
+                calTask = CalTask.AFTER_X_A
+                publishHudAndOverlayState()
+            } else requestCamera(CameraView.A) { calTask = CalTask.AFTER_X_A }
+        }
+    }
+
+    private fun beginCalibrationZ() {
+        val p = roundProfile ?: return
+        if (zHoldCannotFit()) {
+            abortRound("Too little time for Z. Start a fresh game.")
+            return
+        }
+        lastCalibrationMark = null
+        calTask = CalTask.HOLD_Z
+        if (calibrationIsLive) startManualCalibrationHold(p, Axis.Z)
+        else {
+            publishHudAndOverlayState()
+            moveAxis(p, Axis.Z, roundTySec) { captureAfterZ(p) }
+        }
+    }
+
+    private fun captureAfterZ(p: MachineProfile) {
+        calTask = CalTask.SETTLE_Z
+        publishHudAndOverlayState()
+        finishMotion(p) {
+            calTask = CalTask.AFTER_Z_B
+            publishHudAndOverlayState()
+        }
+    }
+
+    private fun zHoldCannotFit(): Boolean {
+        if (calTask !in listOf(CalTask.WAIT_Z, CalTask.AFTER_X_A, CalTask.AFTER_X_B, CalTask.CAMERA_SWITCH) ||
+            panelMode != HudPanelMode.CALIBRATE || roundSxSec <= 0 || roundSySec > 0
+        ) return false
+        val p = roundProfile ?: return false
+        val remaining = remainingRoundSec() ?: return false
+        val required = if (calibrationIsLive) {
+            0.58 + (if (p.tmaxYSec == null) p.humanStopReactionSec else 0.0)
+        } else (PressMath.secondsToMillis(roundTySec) + PRESS_DISPATCH_MS) / 1000.0
+        val drop = if (p.singleButtonMode) 0.0 else p.settleBeforeDropSec + (PLAY_TAP_MS + PRESS_DISPATCH_MS) / 1000.0
+        return remaining < required + drop
+    }
+
+    private fun startManualCalibrationHold(p: MachineProfile, axis: Axis) {
+        val anchor = (if (axis == Axis.X) CalibrationSchedule.xAnchor(p) else CalibrationSchedule.yAnchor(p))
+            ?: return abortRound("Place the control pin first.")
+        val point = p.anchorPoint(anchor) ?: return abortRound("Place the control pin first.")
+        if (!directionPresses.take(axis)) return abortRound("This direction was already used.")
+        val declaredLimit = if (axis == Axis.X) p.tmaxXSec else p.tmaxYSec
+        val reserve = if (axis == Axis.X) maxOf(p.waitBeforeTapSec, p.axisGapSec) + p.cameraSwitchWaitSec + 0.5 else 0.0
+        val drop = if (p.singleButtonMode) 0.0 else p.settleBeforeDropSec + PLAY_TAP_MS / 1000.0
+        val available = (remainingRoundSec() ?: p.roundTimerSec) - reserve - drop - 0.15
+        val limitMs = TravelHold.limitMs(available, declaredLimit)
+            ?: return abortRound("Too little time for this hold. Start a fresh game.")
+        val hold = ManualHold(axis)
+        val currentSession = session
+        manualHold = hold
+        dispatchingControl = true
+        removeControlPatch()
+        publishHudAndOverlayState()
+        // Let the initiating touch finish and let the new HUD layout reach the window manager.
+        handler.postDelayed({
+            if (session != currentSession || manualHold !== hold) return@postDelayed
+            if (AppForegroundState.overlaySuspended.value) return@postDelayed abortRound("Return to the game and start again.")
+            if (!isOnScreen(point)) return@postDelayed abortRound("The control pin is off-screen. Place it again.")
+            if (hold.stopRequested || hudCovers(point)) {
+                abortRound(if (hold.stopRequested) "The hold was stopped before it started. Start a fresh game."
+                    else "Move the panel away from the game control and start again.")
+                return@postDelayed
+            }
+            val started = PressEngine.startContinuousHold(this, anchor, point, limitMs) { elapsed, cancelled ->
+                // Android may report a cancellation before the Stop touch is delivered to the HUD.
+                handler.postDelayed(finishHold@{
+                    dispatchingControl = false
+                    if (session != currentSession || manualHold !== hold || hud == null) {
+                        if (hud != null) publishHudAndOverlayState()
+                        return@finishHold
                     }
-                    val tmax = FitMath.computeTmax(elapsedSec, p.humanStopReactionSec)
-                    if (tmax == null) {
-                        resetCalTask("Hold too short (${String.format(Locale.US, "%.2fs", elapsedSec)}) — wait until wall")
-                        return@zHoldCallback
+                    manualHold = null
+                    val travel = TravelHold.measurementSec(elapsed, limitMs, declaredLimit, hold.stopRequested,
+                        cancelled, p.humanStopReactionSec)
+                    if (travel == null) {
+                        val message = when {
+                            hold.stopRequested -> "The hold was too short to measure travel. Start a fresh game."
+                            cancelled -> "Hold interrupted. Start a fresh game and use Stop to end the hold."
+                            else -> "The hold reached the round time limit. Start a fresh game."
+                        }
+                        abortRound(message)
+                        return@finishHold
                     }
-                    serviceScope.launch {
-                        val repo = Profiles.get(this@OverlayService)
-                        val updated = (activeProfile ?: p).copy(tmaxYSec = tmax)
-                        if (repo.update(updated) is ProfileResult.Ok) activeProfile = updated
-                        DebugLogStore.info(
-                            this@OverlayService, "TMAX_Z",
-                            String.format(Locale.US, "elapsed=%.3fs Tmax_z=%.3fs", elapsedSec, tmax)
-                        )
-                        calTask = CalTask.IDLE
-                        calStepIndex = 4
-                        SoundFx.play(SoundFx.Effect.SPARKLE)
-                        toast(String.format(Locale.US, "Z Wall Tmax = %.2fs", tmax))
-                        publishHudAndOverlayState()
-                    }
-                }
-            }
-            if (!startedZ) resetCalTask("FAILED TO START Z HOLD")
-        }
-    }
-
-    private fun startRoundAfterGo(p: MachineProfile) {
-        val xAnchor = CalibrationSchedule.xAnchor(p) ?: return toast("Place PLAY/X/Z button first.")
-        val xPoint = p.anchorPoint(xAnchor) ?: return
-
-        roundGoNanos = SystemClock.elapsedRealtimeNanos()
-        handler.post(roundTimerTick)
-        roundSxSec = 0.0
-        roundSySec = 0.0
-        roundNx = 0
-        roundNy = 0
-        calTask = CalTask.ROUND_HOLD_X
-        if (!canStartTimedHold(roundTxSec)) return
-        publishHudAndOverlayState()
-
-        val txMs = PressMath.secondsToMillis(roundTxSec)
-        val ok = PressEngine.press(this, xAnchor, xPoint, txMs, p.pressAccuracyTargetMs) { rec ->
-            handler.post {
-                if (calTask != CalTask.ROUND_HOLD_X || roundGoNanos == null) return@post
-                if (rec.cancelled || rec.failureReason != null) {
-                    resetCalTask("X HOLD FAILED")
-                    return@post
-                }
-                val measuredTx = rec.measuredMs / 1_000.0
-                roundTxSec = measuredTx
-                roundSxSec += measuredTx
-                roundNx += 1
-                calTask = CalTask.ROUND_SETTLE_X
-                publishHudAndOverlayState()
-                scheduleAfter(PressMath.secondsToMillis(p.waitBeforeTapSec)) {
-                    activeCameraView = CameraView.A
-                    calTask = CalTask.ROUND_TAP_X_A
-                    SoundFx.play(SoundFx.Effect.NEXT)
-                    publishHudAndOverlayState()
-                }
-            }
-        }
-        if (!ok) resetCalTask("PRESS X FAILED")
-    }
-
-    private fun startWobbleAfterGo(p: MachineProfile) {
-        val xAnchor = CalibrationSchedule.xAnchor(p) ?: return toast("Place PLAY/X/Z button first.")
-        val xPoint = p.anchorPoint(xAnchor) ?: return
-
-        roundGoNanos = SystemClock.elapsedRealtimeNanos()
-        handler.post(roundTimerTick)
-        calTask = CalTask.WOBBLE_HOLD
-        if (!canStartTimedHold(p.wobbleTestPressSec)) return
-        publishHudAndOverlayState()
-
-        val holdMs = PressMath.secondsToMillis(p.wobbleTestPressSec)
-        val ok = PressEngine.press(this, xAnchor, xPoint, holdMs, p.pressAccuracyTargetMs) { rec ->
-            handler.post {
-                if (calTask != CalTask.WOBBLE_HOLD || roundGoNanos == null) return@post
-                if (rec.cancelled || rec.failureReason != null) {
-                    resetCalTask("WOBBLE HOLD FAILED")
-                    return@post
-                }
-                calTask = CalTask.WOBBLE_SETTLE
-                publishHudAndOverlayState()
-                scheduleAfter(PressMath.secondsToMillis(p.waitBeforeTapSec)) {
-                    activeCameraView = CameraView.A
-                    calTask = CalTask.WOBBLE_TAP
-                    SoundFx.play(SoundFx.Effect.NEXT)
-                    publishHudAndOverlayState()
-                }
-            }
-        }
-        if (!ok) resetCalTask("WOBBLE FAILED")
-    }
-
-    private fun advanceImmediatelyFromSettle(next: CalTask) {
-        pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-        pendingTaskRunnable = null
-        calTask = next
-        publishHudAndOverlayState()
-    }
-
-    private fun handleCalibrationScreenTap(rawX: Float, rawY: Float, mode: TapTargetMode) {
-        if (expireTimedRoundIfNeeded()) return
-        val p = activeProfile ?: return
-        val nowMs = System.currentTimeMillis()
-        when (calTask) {
-            CalTask.PRIZE_CAM_A_LEFT -> {
-                widthFirstEdgeU = rawX.toDouble()
-                prizeFirstEdgeY = rawY
-                calTask = CalTask.PRIZE_CAM_A_RIGHT
-                publishHudAndOverlayState()
-            }
-            CalTask.PRIZE_CAM_A_RIGHT -> {
-                val first = widthFirstEdgeU ?: return
-                val widthPx = abs(rawX.toDouble() - first)
-                if (widthPx <= 4.0) {
-                    toast("Tap both left and right edges of the prize.")
-                    return
-                }
-                val centerX = (first + rawX.toDouble()) / 2.0
-                val centerY = ((prizeFirstEdgeY ?: rawY) + rawY) / 2f
-                widthFirstEdgeU = null
-                prizeFirstEdgeY = null
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(
-                        prizeTapAx = centerX,
-                        prizeTapAy = centerY,
-                        prizeWidthPx = widthPx
-                    )
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    switchToCamera(CameraView.B, updated, CalTask.PRIZE_CAM_B)
-                }
-            }
-            CalTask.PRIZE_CAM_B -> {
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(
-                        prizeTapBx = rawX.toDouble(),
-                        prizeTapBy = rawY
-                    )
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    DebugLogStore.info(
-                        this@OverlayService, "PRIZE_MARKED",
-                        String.format(Locale.US, "PA=%.1f PB=%.1f W=%.1f", updated.prizeTapAx ?: 0.0, rawX, updated.prizeWidthPx ?: 0.0)
-                    )
-                    SoundFx.play(SoundFx.Effect.SPARKLE)
-                    calTask = CalTask.IDLE
-                    calStepIndex = if (updated.tmaxXSec == null || updated.tmaxYSec == null) 3 else 4
-                    switchToCameraIfNeededBackToA(updated)
-                    toast("Prize marked on both cameras!")
-                    publishHudAndOverlayState()
-                }
-            }
-            CalTask.AIM_CAM_A -> {
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(
-                        prizeTapAx = rawX.toDouble(),
-                        prizeTapAy = rawY
-                    )
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    switchToCamera(CameraView.B, updated, CalTask.AIM_CAM_B)
-                }
-            }
-            CalTask.AIM_CAM_B -> {
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(
-                        prizeTapBx = rawX.toDouble(),
-                        prizeTapBy = rawY
-                    )
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    calTask = CalTask.IDLE
-                    panelMode = HudPanelMode.AIM_PLAY
-                    roundPlayState = RoundPlayState.IDLE
-                    SoundFx.play(SoundFx.Effect.SPARKLE)
-                    switchToCameraIfNeededBackToA(updated)
-                    publishHudAndOverlayState()
-                }
-            }
-            CalTask.MEASURE_CLAW_WIDTH_LEFT -> {
-                widthFirstEdgeU = rawX.toDouble()
-                calTask = CalTask.MEASURE_CLAW_WIDTH_RIGHT
-                publishHudAndOverlayState()
-            }
-            CalTask.MEASURE_CLAW_WIDTH_RIGHT -> {
-                val first = widthFirstEdgeU ?: return
-                val widthPx = abs(rawX.toDouble() - first)
-                if (widthPx <= 2.0) {
-                    toast("Edges too close — tap both sides of the claw.")
-                    return
-                }
-                widthFirstEdgeU = null
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(clawWidthPx = widthPx)
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    DebugLogStore.info(this@OverlayService, "CLAW_WIDTH", String.format(Locale.US, "W_claw=%.1fpx", widthPx))
-                    val resume = resumeTapTaskAfterRuler
-                    resumeTapTaskAfterRuler = null
-                    if (resume != null) {
-                        calTask = resume
-                        toast("Claw width saved (${widthPx.roundToInt()}px) — now tap edge")
-                        publishHudAndOverlayState()
+                    if (axis == Axis.X) {
+                        roundSxSec = travel
+                        if (declaredLimit == null) learntXLimit = travel
+                        captureAfterX(p)
                     } else {
-                        resetCalTask("CLAW WIDTH SAVED (${widthPx.roundToInt()}px)")
+                        roundSySec = travel
+                        if (declaredLimit == null) learntZLimit = travel
+                        captureAfterZ(p)
                     }
-                }
+                }, if (cancelled) 150L else 0L)
             }
-            CalTask.MEASURE_PRIZE_WIDTH_LEFT -> {
-                widthFirstEdgeU = rawX.toDouble()
-                calTask = CalTask.MEASURE_PRIZE_WIDTH_RIGHT
-                publishHudAndOverlayState()
+            if (!started) abortRound("The hold could not start. Check Accessibility and start a fresh game.")
+        }, 80L)
+    }
+
+    override fun onStopCalibrationHold() {
+        val hold = manualHold ?: return
+        if (hold.stopRequested) return
+        hold.stopRequested = true
+        releaseManualIfActive()
+        publishHudAndOverlayState()
+    }
+
+    private fun releaseManualIfActive() {
+        if (manualHold == null || !PressEngine.isPressing.value) return
+        val view = hud ?: return
+        PressEngine.stopContinuousHold {
+            if (!view.isAttachedToWindow || !view.isShown || !Settings.canDrawOverlays(this) ||
+                AppForegroundState.overlaySuspended.value
+            ) null else {
+                val location = IntArray(2)
+                view.getLocationOnScreen(location)
+                // Use the HUD's upper-left padding at the current window position.
+                AnchorPoint(location[0] + dp(3).toFloat(), location[1] + dp(3).toFloat()).takeIf(::isOnScreen)
             }
-            CalTask.MEASURE_PRIZE_WIDTH_RIGHT -> {
-                val first = widthFirstEdgeU ?: return
-                val widthPx = abs(rawX.toDouble() - first)
-                if (widthPx <= 2.0) {
-                    toast("Edges too close — tap both sides of the prize.")
-                    return
-                }
-                widthFirstEdgeU = null
-                serviceScope.launch {
-                    val updated = (activeProfile ?: p).copy(prizeWidthPx = widthPx)
-                    if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                    resetCalTask("PRIZE WIDTH SAVED (${widthPx.roundToInt()}px)")
-                }
-            }
-            CalTask.ROUND_TAP_X_A, CalTask.ROUND_TAP_X_B,
-            CalTask.ROUND_TAP_Y_FIRST, CalTask.ROUND_TAP_Y_SECOND -> {
-                val u = FitMath.applyEdgeRuler(rawX.toDouble(), mode, p.clawWidthPx)
-                if (u == null) {
-                    resumeTapTaskAfterRuler = calTask
-                    widthFirstEdgeU = null
-                    calTask = CalTask.MEASURE_CLAW_WIDTH_LEFT
-                    toast("Quick 2-tap Claw Ruler first so edge mode knows claw width")
-                    publishHudAndOverlayState()
-                    return
-                }
-                val cam = if (calTask == CalTask.ROUND_TAP_X_A || calTask == CalTask.ROUND_TAP_Y_SECOND) {
-                    CameraView.A
-                } else CameraView.B
-                val row = CalibrationTapRow(
-                    profileId = p.id,
-                    camera = cam,
-                    sxSec = roundSxSec,
-                    nxCount = roundNx,
-                    sySec = roundSySec,
-                    nyCount = roundNy,
-                    uPx = u,
-                    txThisRoundSec = roundTxSec,
-                    tyThisRoundSec = roundTySec,
-                    roundId = activeRoundId,
-                    tapSource = "CAL_${mode.name}",
-                    timestampMs = nowMs
-                )
-                serviceScope.launch {
-                    val repo = Profiles.get(this@OverlayService)
-                    repo.addTap(row)
-                    val updatedY = if (cam == CameraView.A) (activeProfile ?: p).copy(lastTapYaPx = rawY)
-                    else (activeProfile ?: p).copy(lastTapYbPx = rawY)
-                    if (repo.update(updatedY) is ProfileResult.Ok) activeProfile = updatedY
-                }
-                advanceAfterRoundTap(p)
-            }
-            CalTask.WOBBLE_TAP -> {
-                val u = FitMath.applyEdgeRuler(rawX.toDouble(), mode, p.clawWidthPx) ?: run {
-                    resumeTapTaskAfterRuler = CalTask.WOBBLE_TAP
-                    widthFirstEdgeU = null
-                    calTask = CalTask.MEASURE_CLAW_WIDTH_LEFT
-                    toast("Measure claw width first")
-                    publishHudAndOverlayState()
-                    return
-                }
-                wobbleSamplesPx += u
-                if (wobbleSamplesPx.size >= wobbleTargetCount) {
-                    val sigma = FitMath.computeWobbleSigma(wobbleSamplesPx)
-                    serviceScope.launch {
-                        val updated = (activeProfile ?: p).copy(wobbleSigmaPx = sigma)
-                        if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) activeProfile = updated
-                        SoundFx.play(SoundFx.Effect.SPARKLE)
-                        calTask = CalTask.IDLE
-                        calStepIndex = 5
-                        toast("Wobble ±${sigma?.roundToInt() ?: 0}px saved!")
-                        runFitAndSave(updated, switchToPlayWhenDone = true)
-                    }
-                } else {
-                    calTask = CalTask.WOBBLE_WAIT_GO
-                    roundGoNanos = null
-                    publishHudAndOverlayState()
-                }
-            }
-            else -> Unit
         }
     }
 
-    private fun switchToCameraIfNeededBackToA(p: MachineProfile) {
-        activeCameraView = CameraView.A
-        val camPoint = p.anchorPoint(ButtonAnchor.CAMERA_SWITCH) ?: return
-        if (PressEngine.isServiceReady()) {
-            PressEngine.press(this, ButtonAnchor.CAMERA_SWITCH, camPoint, CAM_TAP_MS, p.pressAccuracyTargetMs)
+    private fun startAim(p: MachineProfile) {
+        resetRound()
+        aimReady = false
+        roundProfile = p
+        requestCamera(CameraView.A) {
+            calTask = CalTask.PRIZE_LEFT_EDGE
         }
     }
 
     private fun handleCalibrationSkipTap() {
-        if (expireTimedRoundIfNeeded()) return
-        val p = activeProfile ?: return
-        advanceAfterRoundTap(p)
-    }
-
-    private fun advanceAfterRoundTap(p: MachineProfile) {
-        if (expireTimedRoundIfNeeded()) return
-        when (calTask) {
-            CalTask.ROUND_TAP_X_A -> switchToCamera(CameraView.B, p, CalTask.ROUND_TAP_X_B)
-            CalTask.ROUND_TAP_X_B -> startYMoveInRound(p)
-            CalTask.ROUND_TAP_Y_FIRST -> switchToCamera(CameraView.A, p, CalTask.ROUND_TAP_Y_SECOND)
-            CalTask.ROUND_TAP_Y_SECOND -> {
-                calRoundIndex++
-                SoundFx.play(SoundFx.Effect.SPARKLE)
-                roundGoNanos = null
-                handler.removeCallbacks(roundTimerTick)
-                calTask = CalTask.IDLE
-                val pairsCount = CalibrationSchedule.buildPairs(p).size
-                if (calRoundIndex >= pairsCount) {
-                    calStepIndex = 5
-                    toast("All $pairsCount rounds done! Now Wobble & Fit")
-                } else {
-                    toast("Round $calRoundIndex/$pairsCount done!")
-                }
-                publishHudAndOverlayState()
-            }
-            else -> Unit
-        }
-    }
-
-    private fun startYMoveInRound(p: MachineProfile) {
-        if (expireTimedRoundIfNeeded()) return
-        val yAnchor = CalibrationSchedule.yAnchor(p) ?: return resetCalTask("Z BUTTON NOT SET")
-        val yPoint = p.anchorPoint(yAnchor) ?: return resetCalTask("Z BUTTON NOT SET")
-        calTask = CalTask.ROUND_HOLD_Y
-        if (!canStartTimedHold(roundTySec)) return
+        if (calTask == CalTask.HOME_A) advanceHome(CameraView.A)
+        else if (calTask == CalTask.HOME_B) advanceHome(CameraView.B)
         publishHudAndOverlayState()
+    }
 
-        val tyMs = PressMath.secondsToMillis(roundTySec)
-        val ok = PressEngine.press(this, yAnchor, yPoint, tyMs, p.pressAccuracyTargetMs) { rec ->
-            handler.post {
-                if (calTask != CalTask.ROUND_HOLD_Y || roundGoNanos == null) return@post
-                if (rec.cancelled || rec.failureReason != null) {
-                    resetCalTask("Z HOLD FAILED")
-                    return@post
+    private fun advanceHome(camera: CameraView) {
+        when (camera) {
+            CameraView.A -> requestCamera(CameraView.B) { calTask = CalTask.HOME_B }
+            CameraView.B -> requestCamera(CameraView.A, startsX = true) { beginCalibrationX() }
+        }
+    }
+
+    private fun handleCalibrationScreenTap(rawX: Float, rawY: Float, mode: TapTargetMode) {
+        if (expireTimedRoundIfNeeded() || busy) return
+        val p = roundProfile ?: return
+        val request = currentTapRequest() ?: return
+        val x = rawX.toDouble()
+        DebugLogStore.info(this, "MEASUREMENT", "round=$activeRoundId camera=$activeCameraView step=$calTask u=$x")
+        when (calTask) {
+            CalTask.PRIZE_LEFT_EDGE, CalTask.CLAW_LEFT_EDGE -> {
+                widthFirstEdgeU = x
+                calTask = if (calTask == CalTask.PRIZE_LEFT_EDGE) CalTask.PRIZE_RIGHT_EDGE else CalTask.CLAW_RIGHT_EDGE
+            }
+            CalTask.PRIZE_RIGHT_EDGE, CalTask.CLAW_RIGHT_EDGE -> {
+                val left = widthFirstEdgeU ?: return
+                if (x <= left) {
+                    toast("Mark the edge to the right of the first point.")
+                    return
                 }
-                val measuredTy = rec.measuredMs / 1_000.0
-                roundTySec = measuredTy
-                roundSySec += measuredTy
-                roundNy += 1
-                calTask = CalTask.ROUND_SETTLE_Y
-                publishHudAndOverlayState()
-                scheduleAfter(PressMath.secondsToMillis(p.settleBeforeDropSec)) {
-                    activeCameraView = CameraView.B
-                    calTask = CalTask.ROUND_TAP_Y_FIRST
-                    SoundFx.play(SoundFx.Effect.NEXT)
+                widthFirstEdgeU = null
+                if (calTask == CalTask.PRIZE_RIGHT_EDGE) {
+                    aimA = AnchorPoint(((x + left) / 2).toFloat(), rawY)
+                    aimWidth = x - left
+                    requestCamera(CameraView.B) { calTask = CalTask.AIM_B }
+                } else {
+                    val resume = resumeTapTaskAfterRuler ?: return
+                    resumeTapTaskAfterRuler = null
+                    roundProfile = if (activeCameraView == CameraView.A) p.copy(clawWidthPx = x - left)
+                        else p.copy(clawWidthCamBPx = x - left)
+                    calTask = resume
+                }
+            }
+            CalTask.AIM_B -> {
+                val front = aimA ?: return
+                val width = aimWidth ?: return
+                saveMeasurements(p, emptyList(), refit = false, update = {
+                    it.copy(prizeTapAx = front.x.toDouble(), prizeTapAy = front.y,
+                        prizeTapBx = x, prizeTapBy = rawY, prizeWidthPx = width)
+                }) { aimReady = true }
+            }
+            else -> {
+                val camera = request.camera ?: return
+                val u = FitMath.applyEdgeRuler(x, mode, p.clawWidth(camera))
+                if (u == null) {
+                    resumeTapTaskAfterRuler = calTask
+                    calTask = CalTask.CLAW_LEFT_EDGE
+                    toast("With the claw fully visible, mark both edges first.")
                     publishHudAndOverlayState()
+                    return
+                }
+                val nx = if (roundSxSec > 0) 1 else 0
+                val nz = if (roundSySec > 0) 1 else 0
+                lastCalibrationMark = CalibrationMark(calTask, camera)
+                calibrationSamples += CalibrationTapRow(
+                    profileId = p.id, camera = camera, sxSec = roundSxSec, nxCount = nx,
+                    sySec = roundSySec, nyCount = nz, uPx = u,
+                    txThisRoundSec = roundSxSec, tyThisRoundSec = roundSySec, roundId = activeRoundId,
+                    tapSource = "CAL_${mode.name}", timestampMs = System.currentTimeMillis()
+                )
+                roundProfile = if (camera == CameraView.A) p.copy(lastTapYaPx = rawY) else p.copy(lastTapYbPx = rawY)
+                when (calTask) {
+                    CalTask.HOME_A, CalTask.HOME_B -> advanceHome(camera)
+                    CalTask.AFTER_X_A -> requestCamera(CameraView.B) { calTask = CalTask.AFTER_X_B }
+                    CalTask.AFTER_X_B -> calTask = CalTask.WAIT_Z
+                    CalTask.AFTER_Z_B -> requestCamera(CameraView.A) { calTask = CalTask.AFTER_Z_A }
+                    CalTask.AFTER_Z_A -> calTask = CalTask.REVIEW_CALIBRATION
+                    else -> Unit
                 }
             }
         }
-        if (!ok) resetCalTask("PRESS Z FAILED")
+        publishHudAndOverlayState()
     }
 
-    // ---------- Gameplay Shot & Drag-the-Dot ----------
+    private fun finishCalibration() {
+        val current = roundProfile ?: return
+        val xLimit = learntXLimit
+        val zLimit = learntZLimit
+        saveMeasurements(current, calibrationSamples.toList(), refit = true, update = {
+            it.copy(lastTapYaPx = current.lastTapYaPx, lastTapYbPx = current.lastTapYbPx,
+                clawWidthPx = current.clawWidthPx, clawWidthCamBPx = current.clawWidthCamBPx,
+                tmaxXSec = it.tmaxXSec ?: xLimit, tmaxYSec = it.tmaxYSec ?: zLimit)
+        })
+    }
 
-    private fun executeTargetedMove(p: MachineProfile) {
-        val sol = TargetMath.solveTargeting(p, profileTaps)
-        if (!sol.allowed || sol.txSec == null || sol.tySec == null) {
-            toast(sol.blockingError ?: "Target out of reach")
-            roundPlayState = RoundPlayState.IDLE
+    private fun isOnScreen(point: AnchorPoint): Boolean {
+        val screen = screenSize()
+        return point.isInside(screen.x, screen.y)
+    }
+
+    private fun hudCovers(point: AnchorPoint): Boolean {
+        val view = hud?.takeIf { it.isShown } ?: return false
+        val origin = IntArray(2)
+        view.getLocationOnScreen(origin)
+        return point.x >= origin[0] && point.x < origin[0] + view.width &&
+            point.y >= origin[1] && point.y < origin[1] + view.height
+    }
+
+    private fun pressPlay(p: MachineProfile, next: () -> Unit) {
+        if (!directionPresses.start()) return
+        pressOnce(p, ButtonAnchor.PLAY, PLAY_TAP_MS) { next() }
+    }
+
+    private fun beginTargetedX() {
+        val p = roundProfile ?: return
+        val x = armedShot?.txSec ?: return
+        if (targetedXCannotFit()) return abortRound("Too little time for both holds. Start a fresh game.")
+        roundPlayState = RoundPlayState.HOLDING_X
+        publishHudAndOverlayState()
+        moveAxis(p, Axis.X, x, animate = true) {
+            roundPlayState = RoundPlayState.GAP_XZ
             publishHudAndOverlayState()
+            scheduleAfter(p.axisGapSec) {
+                if (p.singleButtonMode) {
+                    roundPlayState = RoundPlayState.WAIT_Z
+                    publishHudAndOverlayState()
+                } else beginTargetedZ()
+            }
+        }
+    }
+
+    private fun targetedXCannotFit(): Boolean {
+        val p = roundProfile ?: return false
+        val x = armedShot?.txSec ?: return false
+        val z = armedShot?.tySec ?: return false
+        val remaining = remainingRoundSec() ?: return false
+        return targetedHoldBudget(p, x, z) > remaining
+    }
+
+    private fun targetedZCannotFit(): Boolean {
+        val p = roundProfile ?: return false
+        val hold = armedShot?.tySec ?: return false
+        val remaining = remainingRoundSec() ?: return false
+        val drop = if (p.singleButtonMode) 0.0 else p.settleBeforeDropSec + (PLAY_TAP_MS + PRESS_DISPATCH_MS) / 1000.0
+        return (PressMath.secondsToMillis(hold) + PRESS_DISPATCH_MS) / 1000.0 + drop > remaining
+    }
+
+    private fun beginTargetedZ() {
+        val p = roundProfile ?: return
+        val z = armedShot?.tySec ?: return
+        if (targetedZCannotFit()) return abortRound("Too little time for Z. Start a fresh game.")
+        roundPlayState = RoundPlayState.HOLDING_Z
+        publishHudAndOverlayState()
+        moveAxis(p, Axis.Z, z, animate = true) {
+            roundPlayState = RoundPlayState.SETTLING
+            publishHudAndOverlayState()
+            finishMotion(p) { enterDragDot(activeCameraView) }
+        }
+    }
+
+    private fun finishMotion(p: MachineProfile, next: () -> Unit) {
+        if (p.singleButtonMode) {
+            // Releasing Z triggers the drop on the shared control.
+            stopRoundTimer()
+            scheduleAfter(p.waitBeforeTapSec, next)
+        } else {
+            scheduleAfter(p.settleBeforeDropSec) {
+                pressOnce(p, ButtonAnchor.DROP, PLAY_TAP_MS) {
+                    stopRoundTimer()
+                    scheduleAfter(p.waitBeforeTapSec, next)
+                }
+            }
+        }
+    }
+
+    private fun moveAxis(p: MachineProfile, axis: Axis, seconds: Double, animate: Boolean = false, next: () -> Unit) {
+        val anchor = (if (axis == Axis.X) CalibrationSchedule.xAnchor(p) else CalibrationSchedule.yAnchor(p))
+            ?: return abortRound("Place the control pin first.")
+        val duration = PressMath.secondsToMillis(seconds)
+        if (!directionPresses.take(axis)) return abortRound("This direction was already used. Start a new game.")
+        if (animate) startDotAnimation(p, axis, duration)
+        pressOnce(p, anchor, duration) { record ->
+            // Callback elapsed time includes Android dispatch and callback overhead.
+            // A completed gesture's programmed duration is the hold the model can reproduce.
+            val hold = record.requestedMs / 1000.0
+            if (axis == Axis.X) roundSxSec = hold else roundSySec = hold
+            if (animate) publishOverlayOnly()
+            next()
+        }
+    }
+
+    private fun pressOnce(p: MachineProfile, anchor: ButtonAnchor, durationMs: Long, next: (PressRecord) -> Unit) {
+        if (expireTimedRoundIfNeeded()) return
+        if (remainingRoundSec()?.let { (durationMs + PRESS_DISPATCH_MS) / 1000.0 > it } == true) {
+            abortRound("Too little round time left for this hold. Start a fresh game.")
             return
         }
-        val xAnchor = CalibrationSchedule.xAnchor(p) ?: return
-        val xPoint = p.anchorPoint(xAnchor) ?: return
-        val yAnchor = CalibrationSchedule.yAnchor(p) ?: return
-        val yPoint = p.anchorPoint(yAnchor) ?: return
-
-        val txSec = sol.txSec
-        val tySec = sol.tySec
-        shotSxSec = 0.0
-        shotSySec = 0.0
-        roundPlayState = RoundPlayState.HOLDING_X
-
-        // Schedule live dot animation for X move on both cameras
-        val nowNanos = SystemClock.elapsedRealtimeNanos()
-        val txNanos = (txSec * 1_000_000_000.0).toLong()
-        dotAnimCamA = DotAnimSegment(
-            CameraView.A,
-            uStart = TargetMath.predictU(p, CameraView.A, 0.0, 0, 0.0, 0) ?: (p.hA ?: 0.0),
-            uEnd = TargetMath.predictU(p, CameraView.A, txSec, 1, 0.0, 0) ?: (p.hA ?: 0.0),
-            startNanos = nowNanos,
-            endNanos = nowNanos + txNanos
-        )
-        dotAnimCamB = DotAnimSegment(
-            CameraView.B,
-            uStart = TargetMath.predictU(p, CameraView.B, 0.0, 0, 0.0, 0) ?: (p.hB ?: 0.0),
-            uEnd = TargetMath.predictU(p, CameraView.B, txSec, 1, 0.0, 0) ?: (p.hB ?: 0.0),
-            startNanos = nowNanos,
-            endNanos = nowNanos + txNanos
-        )
-        handler.post(dotAnimTick)
-        publishHudAndOverlayState()
-
-        PressEngine.press(this, xAnchor, xPoint, PressMath.secondsToMillis(txSec), p.pressAccuracyTargetMs) { recX ->
-            handler.post xDone@{
-                if (recX.cancelled || recX.failureReason != null) {
-                    roundPlayState = RoundPlayState.IDLE
-                    publishHudAndOverlayState()
-                    toast("X move failed")
-                    return@xDone
-                }
-                shotSxSec = recX.measuredMs / 1_000.0
-                roundPlayState = RoundPlayState.GAP_XZ
+        val point = p.anchorPoint(anchor) ?: return abortRound("Place the ${anchor.displayName} pin first.")
+        val currentSession = session
+        dispatchingControl = true
+        removeControlPatch()
+        val dispatch = Runnable {
+            if (currentSession != session || expireTimedRoundIfNeeded()) {
+                dispatchingControl = false
                 publishHudAndOverlayState()
-
-                scheduleAfter(PressMath.secondsToMillis(p.axisGapSec)) {
-                    val latest = activeProfile ?: p
-                    roundPlayState = RoundPlayState.HOLDING_Z
-                    val zStartNanos = SystemClock.elapsedRealtimeNanos()
-                    val tyNanos = (tySec * 1_000_000_000.0).toLong()
-                    dotAnimCamA = DotAnimSegment(
-                        CameraView.A,
-                        uStart = TargetMath.predictU(latest, CameraView.A, shotSxSec, 1, 0.0, 0) ?: 0.0,
-                        uEnd = TargetMath.predictU(latest, CameraView.A, shotSxSec, 1, tySec, 1) ?: 0.0,
-                        startNanos = zStartNanos,
-                        endNanos = zStartNanos + tyNanos
-                    )
-                    dotAnimCamB = DotAnimSegment(
-                        CameraView.B,
-                        uStart = TargetMath.predictU(latest, CameraView.B, shotSxSec, 1, 0.0, 0) ?: 0.0,
-                        uEnd = TargetMath.predictU(latest, CameraView.B, shotSxSec, 1, tySec, 1) ?: 0.0,
-                        startNanos = zStartNanos,
-                        endNanos = zStartNanos + tyNanos
-                    )
-                    publishHudAndOverlayState()
-
-                    PressEngine.press(this, yAnchor, yPoint, PressMath.secondsToMillis(tySec), latest.pressAccuracyTargetMs) { recZ ->
-                        handler.post zDone@{
-                            if (recZ.cancelled || recZ.failureReason != null) {
-                                roundPlayState = RoundPlayState.IDLE
-                                publishHudAndOverlayState()
-                                toast("Z move failed")
-                                return@zDone
-                            }
-                            shotSySec = recZ.measuredMs / 1_000.0
-                            roundPlayState = RoundPlayState.SETTLING
-                            lastCorrectionTapIds.clear()
-                            publishHudAndOverlayState()
-
-                            // Update 3x3 coverage grid
-                            val newMask = TargetMath.updateCoverageMask(
-                                latest.coverageMask, shotSxSec, shotSySec, latest.tmaxXSec, latest.tmaxYSec
-                            )
-                            serviceScope.launch {
-                                val updated = (activeProfile ?: latest).copy(coverageMask = newMask)
-                                if (Profiles.get(this@OverlayService).update(updated) is ProfileResult.Ok) {
-                                    activeProfile = updated
-                                }
-                            }
-
-                            scheduleAfter(PressMath.secondsToMillis(latest.waitBeforeTapSec)) {
-                                enterDragDotForCamera(CameraView.A)
-                            }
-                        }
+                return@Runnable
+            }
+            val problem = when {
+                AppForegroundState.overlaySuspended.value -> "Return to the game before pressing the control."
+                !isOnScreen(point) -> "The control pin is off-screen. Place it again."
+                hudCovers(point) -> "Move the panel away from the game control and start again."
+                else -> null
+            }
+            if (problem != null) {
+                dispatchingControl = false
+                abortRound(problem)
+                return@Runnable
+            }
+            PressEngine.press(this, anchor, point, durationMs, p.pressAccuracyTargetMs) { record ->
+                handler.post {
+                    dispatchingControl = false
+                    if (hud == null) return@post
+                    if (currentSession != session || expireTimedRoundIfNeeded()) {
+                        publishHudAndOverlayState()
+                        return@post
                     }
+                    if (record.cancelled || record.failureReason != null) {
+                        abortRound("The hold was interrupted. Finish or reset this game before starting again.")
+                    } else next(record)
                 }
             }
         }
+        // Give Android one frame to remove the touch window before injecting at the same point.
+        handler.postDelayed(dispatch, PRESS_DISPATCH_MS)
     }
 
-    private fun enterDragDotForCamera(cam: CameraView) {
-        val p = activeProfile ?: return
-        activeCameraView = cam
-        val pred = TargetMath.predictU(p, cam, shotSxSec, 1, shotSySec, 1) ?: (p.prizeTapAx ?: 300.0)
-        dragPredictedU = pred
-        dragCurrentU = pred
-        roundPlayState = if (cam == CameraView.A) RoundPlayState.DRAG_DOT_A else RoundPlayState.DRAG_DOT_B
-        SoundFx.play(SoundFx.Effect.NEXT)
+    private fun startDotAnimation(p: MachineProfile, axis: Axis, durationMs: Long) {
+        val start = SystemClock.elapsedRealtimeNanos()
+        val hold = durationMs / 1000.0
+        for (camera in CameraView.entries) {
+            val from = TargetMath.predictU(p, camera, roundSxSec, if (axis == Axis.X) 0 else 1, 0.0, 0) ?: continue
+            val to = if (axis == Axis.X) TargetMath.predictU(p, camera, hold, 1, 0.0, 0)
+                else TargetMath.predictU(p, camera, roundSxSec, 1, hold, 1)
+            dotAnimations.getOrPut(camera, ::mutableListOf).add(
+                DotAnimSegment(from, to ?: from, start, start + durationMs * 1_000_000)
+            )
+        }
+        handler.removeCallbacks(dotAnimTick)
+        handler.post(dotAnimTick)
+    }
+
+    private fun enterDragDot(camera: CameraView) {
+        val p = roundProfile ?: return
+        val prediction = TargetMath.predictU(p, camera, roundSxSec, 1, roundSySec, 1)
+            ?: return abortRound("No prediction is available for this camera.")
+        dragPredictedU = prediction
+        dragCurrentU = prediction
+        roundPlayState = if (camera == CameraView.A) RoundPlayState.DRAG_DOT_A else RoundPlayState.DRAG_DOT_B
         publishHudAndOverlayState()
     }
 
     private fun saveDragDotFix() {
-        val p = activeProfile ?: return
-        val cam = if (roundPlayState == RoundPlayState.DRAG_DOT_A) CameraView.A else CameraView.B
-        val miss = dragCurrentU - dragPredictedU
-        if (TargetMath.isCorrectionOutlier(miss, recentMissesPx, p.outlierMedianMultiplier)) {
-            toast(String.format(Locale.US, "Large fix (%+.0fpx) — saved; Undo available", miss))
+        if (busy || activeOutlier != null || calTask != CalTask.IDLE) return
+        val p = roundProfile ?: return
+        val camera = when (roundPlayState) {
+            RoundPlayState.DRAG_DOT_A -> CameraView.A
+            RoundPlayState.DRAG_DOT_B -> CameraView.B
+            else -> return
         }
-        recentMissesPx += miss
-        if (recentMissesPx.size > 12) recentMissesPx.removeAt(0)
-
+        val miss = dragCurrentU - dragPredictedU
+        DebugLogStore.info(this, "CORRECTION",
+            "round=$activeRoundId camera=$camera predicted=$dragPredictedU measured=$dragCurrentU miss=$miss")
         val row = CalibrationTapRow(
-            profileId = p.id,
-            camera = cam,
-            sxSec = shotSxSec,
-            nxCount = 1,
-            sySec = shotSySec,
-            nyCount = 1,
-            uPx = dragCurrentU,
-            txThisRoundSec = shotSxSec,
-            tyThisRoundSec = shotSySec,
-            roundId = System.currentTimeMillis(),
-            tapSource = "DRAG_DOT",
-            timestampMs = System.currentTimeMillis()
+            profileId = p.id, camera = camera, sxSec = roundSxSec, nxCount = 1,
+            sySec = roundSySec, nyCount = 1, uPx = dragCurrentU, txThisRoundSec = roundSxSec,
+            tyThisRoundSec = roundSySec, roundId = activeRoundId, tapSource = "DRAG_DOT",
+            timestampMs = System.currentTimeMillis(), predictionMissPx = miss, predictionPrizeWidthPx = p.prizeWidthPx
         )
-        serviceScope.launch {
-            val id = Profiles.get(this@OverlayService).addTap(row)
-            lastCorrectionTapIds += id
-            DebugLogStore.info(
-                this@OverlayService, "DRAG_DOT",
-                String.format(Locale.US, "cam=%s pred=%.1f drag=%.1f miss=%+.1f", cam.name, dragPredictedU, dragCurrentU, miss)
-            )
-            advanceAfterDragDot(saved = true)
+        val recent = profileTaps.filter { !it.dropped && it.camera == camera }
+            .mapNotNull { it.predictionMissPx }.takeLast(p.scoreWindowSize)
+        if (TargetMath.isCorrectionOutlier(miss, recent, p.outlierMedianMultiplier)) {
+            activeOutlier = PendingOutlier(0, String.format(Locale.US, "This mark is %+.0f px from the prediction. Keep it?", miss), row)
+            publishHudAndOverlayState()
+        } else {
+            correctionSamples += row
+            advanceAfterDragDot()
         }
     }
 
-    private fun advanceAfterDragDot(saved: Boolean) {
-        val p = activeProfile ?: return
-        if (roundPlayState == RoundPlayState.DRAG_DOT_A) {
-            val camPoint = p.anchorPoint(ButtonAnchor.CAMERA_SWITCH)
-            activeCameraView = CameraView.B
-            if (camPoint != null && PressEngine.isServiceReady()) {
-                roundPlayState = RoundPlayState.SWITCH_DOT_B
-                publishHudAndOverlayState()
-                PressEngine.press(this, ButtonAnchor.CAMERA_SWITCH, camPoint, CAM_TAP_MS, p.pressAccuracyTargetMs) {
-                    handler.post {
-                        scheduleAfter(PressMath.secondsToMillis(p.cameraSwitchWaitSec)) {
-                            if (roundPlayState == RoundPlayState.SWITCH_DOT_B) {
-                                enterDragDotForCamera(CameraView.B)
-                            }
-                        }
-                    }
-                }
-            } else {
-                roundPlayState = RoundPlayState.SWITCH_DOT_B
-                publishHudAndOverlayState()
-            }
+    private fun advanceAfterDragDot() {
+        if (activeOutlier != null || busy || calTask != CalTask.IDLE ||
+            roundPlayState !in listOf(RoundPlayState.DRAG_DOT_A, RoundPlayState.DRAG_DOT_B)
+        ) return
+        val p = roundProfile ?: return
+        // Every shot starts review on the camera that was already on screen.
+        val first = correctionReviewStart ?: activeCameraView.also { correctionReviewStart = it }
+        if (activeCameraView == first) {
+            roundPlayState = RoundPlayState.SAVING
+            requestCamera(if (first == CameraView.A) CameraView.B else CameraView.A) { enterDragDot(requestedCamera) }
         } else {
-            roundPlayState = RoundPlayState.IDLE
-            switchToCameraIfNeededBackToA(p)
-            if (saved && lastCorrectionTapIds.isNotEmpty()) {
-                runFitAndSave(p, switchToPlayWhenDone = false)
-            } else {
-                publishHudAndOverlayState()
-            }
+            val samples = correctionSamples.toList()
+            val x = roundSxSec
+            val z = roundSySec
+            saveMeasurements(p, samples, refit = samples.isNotEmpty(), update = {
+                it.copy(coverageMask = TargetMath.updateCoverageMask(
+                    it.coverageMask, x, z, it.tmaxXSec, it.tmaxYSec
+                ))
+            })
         }
+    }
+
+    private var correctionReviewStart: CameraView? = null
+
+    private fun lastCorrectionRows(): List<CalibrationTapRow> {
+        val rows = profileTaps.filter { !it.dropped && it.tapSource == "DRAG_DOT" }
+        val lastRound = rows.lastOrNull()?.roundId ?: return emptyList()
+        return rows.filter { it.roundId == lastRound }
     }
 
     private fun undoLastCorrection() {
-        if (lastCorrectionTapIds.isEmpty()) return
         val p = activeProfile ?: return
-        val toRemove = lastCorrectionTapIds.toList()
-        lastCorrectionTapIds.clear()
-        serviceScope.launch {
-            val repo = Profiles.get(this@OverlayService)
-            for (id in toRemove) repo.deleteTap(id)
-            roundPlayState = RoundPlayState.IDLE
-            toast("Last dot correction undone")
-            runFitAndSave(p, switchToPlayWhenDone = false)
+        val rows = lastCorrectionRows()
+        if (rows.isEmpty()) return
+        val backup = p.correctionBackup?.takeIf { it.roundId == rows.first().roundId }
+        saveMeasurements(p, emptyList(), refit = backup == null, removeIds = rows.map { it.id },
+            update = { backup?.restore(it) ?: it }) {
+            learningNote = when {
+                backup != null -> "Previous calibration restored."
+                activeProfile?.isModelFitted() == true -> "Last correction removed."
+                else -> "Last correction removed. Take more calibration marks before aiming."
+            }
         }
     }
 
-    // ---------- Fit & Save ----------
-
-    private fun runFitAndSave(profile: MachineProfile, switchToPlayWhenDone: Boolean = false) {
-        serviceScope.launch {
-            val repo = Profiles.get(this@OverlayService)
-            val rows = repo.getTaps(profile.id)
-            val res: TwoCameraFitResult = FitMath.fitBoth(rows, profile)
-            if (res.fitA == null || res.fitB == null) {
-                val msg = listOfNotNull(res.errorA, res.errorB).joinToString(" | ")
-                toast(msg)
-                DebugLogStore.warning(this@OverlayService, "FIT_INCOMPLETE", msg)
-                return@launch
-            }
-            if (res.modelError != null) {
-                toast(res.modelError)
-                DebugLogStore.warning(this@OverlayService, "FIT_REJECTED", res.modelError)
-                return@launch
-            }
-
-            val flagged = mutableListOf<PendingOutlier>()
-            collectOutliers(res.fitA.camera, res.fitA.outlierRowIds, res.fitA.residualsByRowId, res.fitA.medianAbsResidual, rows, flagged)
-            collectOutliers(res.fitB.camera, res.fitB.outlierRowIds, res.fitB.residualsByRowId, res.fitB.medianAbsResidual, rows, flagged)
-            val nextOutlier = flagged.firstOrNull { it.tapId !in reviewedOutlierTapIds }
-            if (nextOutlier != null) {
-                activeOutlier = nextOutlier
-                publishHudAndOverlayState()
-                return@launch
-            }
-
-            val updated = (activeProfile ?: profile).copy(
-                hA = res.fitA.h, a = res.fitA.a, b = res.fitA.b, pA = res.fitA.p, qA = res.fitA.q,
-                hB = res.fitB.h, d = res.fitB.a, e = res.fitB.b, pB = res.fitB.p, qB = res.fitB.q,
-                calibrationScore = res.scoreOutOf10
-            )
-            if (repo.update(updated) is ProfileResult.Ok) activeProfile = updated
-            res.warnings.forEach { w ->
-                DebugLogStore.warning(this@OverlayService, "FIT_WARN", w)
-                toast(w)
-            }
-            SoundFx.play(SoundFx.Effect.FANFARE)
-            toast(
-                if (res.scoreOutOf10 != null) String.format(Locale.US, "Fit saved: %.1f/10", res.scoreOutOf10)
-                else "Fit saved!"
-            )
-            if (switchToPlayWhenDone) {
-                panelMode = HudPanelMode.AIM_PLAY
-            }
-            publishHudAndOverlayState()
+    override fun onCalOutlierDecision(drop: Boolean) {
+        val review = activeOutlier ?: return
+        activeOutlier = null
+        if (review.correction != null) {
+            if (!drop) correctionSamples += review.correction
+            advanceAfterDragDot()
+        } else {
+            val p = activeProfile ?: return
+            reviewedOutlierTapIds += review.tapId
+            saveMeasurements(p, emptyList(), refit = true, removeIds = if (drop) listOf(review.tapId) else emptyList(),
+                correctionRoundId = review.refitRoundId)
         }
     }
 
-    private fun collectOutliers(
-        cam: CameraView,
-        ids: List<Long>,
-        residuals: Map<Long, Double>,
-        medianAbs: Double,
-        rows: List<CalibrationTapRow>,
-        out: MutableList<PendingOutlier>
+    private fun saveMeasurements(
+        profile: MachineProfile,
+        samples: List<CalibrationTapRow>,
+        refit: Boolean,
+        removeIds: List<Long> = emptyList(),
+        correctionRoundId: Long? = samples.firstOrNull { it.tapSource == "DRAG_DOT" }?.roundId,
+        update: (MachineProfile) -> MachineProfile = { it },
+        done: () -> Unit = {}
     ) {
-        val byId = rows.associateBy { it.id }
-        for (id in ids) {
-            val row = byId[id] ?: continue
-            val resPx = residuals[id] ?: 0.0
-            val idx = rows.indexOf(row) + 1
-            val camNum = if (cam == CameraView.A) "1" else "2"
-            out += PendingOutlier(
-                tapId = id,
-                prompt = String.format(
-                    Locale.US,
-                    "Tap #%d (Cam %s) is %+.0fpx off vs %.0fpx median. Keep or drop?",
-                    idx, camNum, resPx, medianAbs
-                )
-            )
+        val currentSession = session
+        busy = true
+        calTask = CalTask.SAVING
+        publishHudAndOverlayState()
+        serviceScope.launch {
+            val repo = Profiles.get(this@OverlayService)
+            try {
+                val reviewed = reviewedOutlierTapIds.toSet()
+                var rows = emptyList<CalibrationTapRow>()
+                var fit: TwoCameraFitResult? = null
+                var flagged: PendingOutlier? = null
+                var keptPrevious = false
+                val updated = repo.updateCalibration(profile.id, samples, removeIds) { old, saved ->
+                    rows = saved
+                    val next = update(old)
+                    fit = if (refit) FitMath.fitBoth(saved, next) else null
+                    flagged = fit?.let { firstOutlier(it, saved, reviewed) }?.copy(refitRoundId = correctionRoundId)
+                    val score = FitMath.verifiedScore(saved, next)
+                    val result = fit
+                    val correctionPresent = correctionRoundId != null &&
+                        saved.any { it.roundId == correctionRoundId && it.tapSource == "DRAG_DOT" }
+                    val backup = if (correctionPresent && correctionRoundId != null)
+                        old.correctionBackup?.takeIf { it.roundId == correctionRoundId }
+                            ?: CorrectionModelBackup.capture(old, correctionRoundId)
+                        else if (refit && flagged == null) null else next.correctionBackup
+                    val scored = next.copy(calibrationScore = score, correctionBackup = backup)
+                    keptPrevious = flagged == null && correctionPresent && correctionRoundId != null && old.isModelFitted() &&
+                        CorrectionLearning.worsensValidation(old, saved, correctionRoundId)
+                    if (result != null && flagged == null && !keptPrevious) {
+                        if (removeIds.isNotEmpty() && (result.fitA == null || result.fitB == null || result.modelError != null))
+                            scored.withoutFit()
+                        else applyFit(scored, result, saved)
+                    } else scored
+                }
+                if (currentSession != session) return@launch
+                if (updated == null) {
+                    abortRound("The machine profile was removed.")
+                    return@launch
+                }
+                activeProfile = updated
+                profileTaps = rows
+                syncRoundProgressFromTaps(rows)
+                resetRound()
+                activeOutlier = flagged
+                if (correctionRoundId != null && flagged == null) {
+                    learningNote = if (keptPrevious) "Previous calibration kept. The new fit scored worse on earlier shots."
+                        else "Correction saved. You can undo the last fix."
+                }
+                if (flagged == null && !keptPrevious) fit?.let(::reportFit)
+                done()
+            } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                DebugLogStore.warning(this@OverlayService, "SAVE_FAILED", error.javaClass.simpleName)
+                if (currentSession == session) abortRound("Couldn't save the measurements.")
+            } finally {
+                if (currentSession == session) {
+                    busy = false
+                    publishHudAndOverlayState()
+                } else if (!busy) {
+                    publishHudAndOverlayState()
+                }
+            }
         }
     }
 
-    private fun ensureReadyForAutoPress(p: MachineProfile): Boolean {
-        if (!PressEngine.isServiceReady()) {
-            toast("Enable Accessibility Service in the app first.")
+    private fun firstOutlier(
+        fit: TwoCameraFitResult,
+        rows: List<CalibrationTapRow>,
+        reviewed: Set<Long>
+    ): PendingOutlier? {
+        val id = listOfNotNull(fit.fitA, fit.fitB).flatMap { it.outlierRowIds }
+            .firstOrNull { it !in reviewed } ?: return null
+        val row = rows.firstOrNull { it.id == id } ?: return null
+        return PendingOutlier(id, "A stored mark in ${cameraName(row.camera)} is far from the fit. Keep it?")
+    }
+
+    private fun applyFit(p: MachineProfile, fit: TwoCameraFitResult, rows: List<CalibrationTapRow>): MachineProfile {
+        val a = fit.fitA
+        val b = fit.fitB
+        if (a == null || b == null || fit.modelError != null) return p
+        return p.copy(
+            hA = a.h, a = a.a, b = a.b, pA = a.p, qA = a.q,
+            hB = b.h, d = b.a, e = b.b, pB = b.p, qB = b.q,
+            calibrationScore = fit.scoreOutOf10,
+            modelProvisional = fit.quality != FitQuality.FULL_OLS,
+            wobbleSigmaPx = FitMath.repeatWobble(rows)
+        )
+    }
+
+    private fun reportFit(fit: TwoCameraFitResult) {
+        val problem = fit.modelError ?: listOfNotNull(fit.errorA, fit.errorB).joinToString(" · ")
+        if (problem.isNotBlank()) {
+            calibrationNotice = if (fit.modelError != null) "Use two different camera views, then try calibration again."
+                else "More marks needed. If the claw is hidden at the start, capture another game with different holds."
+            toast(problem)
+        } else calibrationNotice = null
+        fit.warnings.forEach { DebugLogStore.warning(this, "FIT_WARN", it) }
+        fit.warnings.firstOrNull()?.let(::toast)
+    }
+
+    private fun ensureReadyForPress(p: MachineProfile): Boolean {
+        if (!PressEngine.isServiceReady() || PressEngine.isPressing.value) {
+            toast("Enable Accessibility and wait for any active gesture to finish.")
             return false
         }
-        if (CalibrationSchedule.xAnchor(p) == null || CalibrationSchedule.yAnchor(p) == null) {
-            toast("Place the PLAY/X/Z button first.")
+        if (AppForegroundState.overlaySuspended.value) {
+            toast("Return to the game first.")
+            return false
+        }
+        if (!p.requiredAnchorsPlaced()) {
+            toast("Place and lock the control pin first.")
+            return false
+        }
+        if (!usableControlPins(p)) {
+            toast("A control pin is off-screen. Reposition the pins for this screen.")
             return false
         }
         return true
     }
 
-    private fun resetCalTask(statusNote: String? = null) {
-        pendingTaskRunnable?.let { handler.removeCallbacks(it) }
+    private fun usableControlPins(p: MachineProfile): Boolean =
+        p.requiredAnchorsPlaced() && p.visibleAnchors().all { p.anchorPoint(it)?.let(::isOnScreen) == true }
+
+    private fun roundInProgress(): Boolean =
+        busy || activeOutlier != null || calTask != CalTask.IDLE || roundPlayState != RoundPlayState.IDLE
+
+    private fun resetRound() {
+        session++
+        releaseManualIfActive()
+        if (manualHold != null) dispatchingControl = false
+        manualHold = null
+        lastCalibrationMark = null
+        addedHomeMarks = false
+        learntXLimit = null
+        learntZLimit = null
+        calibrationIsLive = false
+        pendingTaskRunnable?.let(handler::removeCallbacks)
         pendingTaskRunnable = null
-        handler.removeCallbacks(roundTimerTick)
+        handler.removeCallbacks(dotAnimTick)
+        stopRoundTimer()
         overlayPassThrough = false
-        roundGoNanos = null
-        stepHoldStartNanos = null
-        widthFirstEdgeU = null
-        prizeFirstEdgeY = null
-        resumeTapTaskAfterRuler = null
+        afterCameraSwitch = null
+        cameraReadyStartsX = false
         calTask = CalTask.IDLE
-        publishHudAndOverlayState()
-        if (statusNote != null) toast(statusNote)
+        roundPlayState = RoundPlayState.IDLE
+        roundProfile = null
+        roundSxSec = 0.0
+        roundSySec = 0.0
+        directionPresses = DirectionPresses()
+        calibrationSamples.clear()
+        correctionSamples.clear()
+        correctionReviewStart = null
+        dotAnimations.clear()
+        activeOutlier = null
+        widthFirstEdgeU = null
+        resumeTapTaskAfterRuler = null
+        aimA = null
+        aimWidth = null
+        busy = false
+        if (armedShot != null) aimReady = false
+        armedShot = null
     }
 
-    private fun scheduleAfter(delayMs: Long, action: () -> Unit) {
-        pendingTaskRunnable?.let { handler.removeCallbacks(it) }
-        val r = Runnable {
+    private fun abortRound(message: String = "Round cancelled. Finish or reset the game before starting again.") {
+        resetRound()
+        aimReady = false
+        toast(message)
+        publishHudAndOverlayState()
+    }
+
+    private fun scheduleAfter(seconds: Double, action: () -> Unit) {
+        pendingTaskRunnable?.let(handler::removeCallbacks)
+        val currentSession = session
+        val task = Runnable {
             pendingTaskRunnable = null
-            action()
+            if (session == currentSession && !expireTimedRoundIfNeeded()) action()
         }
-        pendingTaskRunnable = r
-        handler.postDelayed(r, delayMs.coerceAtLeast(0L))
+        pendingTaskRunnable = task
+        handler.postDelayed(task, PressMath.secondsToMillis(seconds).coerceAtLeast(0L))
+    }
+
+    private fun startRoundTimer() {
+        roundGoNanos = SystemClock.elapsedRealtimeNanos()
+        handler.post(roundTimerTick)
+    }
+
+    private fun stopRoundTimer() {
+        roundGoNanos = null
+        handler.removeCallbacks(roundTimerTick)
+    }
+
+    private fun remainingRoundSec(): Double? {
+        val start = roundGoNanos ?: return null
+        val limit = roundProfile?.roundTimerSec ?: return null
+        return limit - (SystemClock.elapsedRealtimeNanos() - start) / 1_000_000_000.0
     }
 
     private fun expireTimedRoundIfNeeded(): Boolean {
-        val startedAt = roundGoNanos ?: return false
-        val limitSec = activeProfile?.roundTimerSec ?: 30.0
-        val elapsedSec = (SystemClock.elapsedRealtimeNanos() - startedAt) / 1_000_000_000.0
-        if (elapsedSec < limitSec) return false
-        resetCalTask("ROUND TIMER EXPIRED")
-        return true
-    }
-
-    private fun canStartTimedHold(holdSec: Double): Boolean {
-        val startedAt = roundGoNanos ?: return true
-        val limitSec = activeProfile?.roundTimerSec ?: 30.0
-        val elapsedSec = (SystemClock.elapsedRealtimeNanos() - startedAt) / 1_000_000_000.0
-        if (elapsedSec >= limitSec) {
-            resetCalTask("ROUND TIMER EXPIRED")
-            return false
-        }
-        if (holdSec > limitSec - elapsedSec) {
-            resetCalTask("NOT ENOUGH ROUND TIME")
-            return false
-        }
+        if (remainingRoundSec()?.let { it <= 0.0 } != true) return false
+        abortRound("Round timer expired. Start a fresh game.")
         return true
     }
 
@@ -2218,7 +2036,7 @@ class OverlayService : Service(), HudView.Listener {
     private fun keepInsideScreen() {
         val screen = screenSize()
         val hudW = hudParams.width.coerceAtLeast(1)
-        val hudH = if (hudParams.height > 0) hudParams.height else dp(180)
+        val hudH = if (hudParams.height > 0) hudParams.height else (hud?.height ?: 0).takeIf { it > 0 } ?: dp(160)
         hudParams.x = hudParams.x.coerceIn(0, (screen.x - hudW).coerceAtLeast(0))
         hudParams.y = hudParams.y.coerceIn(0, (screen.y - hudH).coerceAtLeast(0))
     }
@@ -2259,7 +2077,7 @@ class OverlayService : Service(), HudView.Listener {
         return NotificationCompat.Builder(this, CHANNEL_RUNNING)
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setContentTitle("Claw Assistant V2 Overlay")
-            .setContentText("HUD active — touches pass through when locked")
+            .setContentText("Game controls are active")
             .setOngoing(true)
             .setContentIntent(openApp)
             .addAction(0, "STOP", stopHud)

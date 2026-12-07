@@ -14,23 +14,47 @@ import com.clawassistant.theme.HudTheme
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
-/** Tracks whether any of this app's own Activities is currently in the foreground. */
+/** Keeps the game overlay off our own activities and Android settings they open. */
 object AppForegroundState {
-    private val resumedCount = AtomicInteger(0)
+    private var startedActivities = 0
+    private var lookingAtSystemSettings = false
+    private val suspended = MutableStateFlow(false)
+    val overlaySuspended = suspended.asStateFlow()
 
-    val isActivityResumed: Boolean
-        get() = resumedCount.get() > 0
-
-    internal fun onResumed() {
-        resumedCount.incrementAndGet()
+    fun openSystemSettings(activity: Activity, intent: android.content.Intent) {
+        lookingAtSystemSettings = true
+        publish()
+        try {
+            activity.startActivity(intent)
+        } catch (failure: RuntimeException) {
+            lookingAtSystemSettings = false
+            publish()
+            throw failure
+        }
     }
 
-    internal fun onPaused() {
-        resumedCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+    internal fun onStarted() {
+        startedActivities++
+        publish()
+    }
+
+    internal fun onStopped() {
+        startedActivities = (startedActivities - 1).coerceAtLeast(0)
+        publish()
+    }
+
+    internal fun onResumed() {
+        lookingAtSystemSettings = false
+        publish()
+    }
+
+    private fun publish() {
+        suspended.value = startedActivities > 0 || lookingAtSystemSettings
     }
 }
 
@@ -42,10 +66,10 @@ class ClawApp : Application() {
         super.onCreate()
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
             override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-            override fun onActivityStarted(activity: Activity) = Unit
+            override fun onActivityStarted(activity: Activity) = AppForegroundState.onStarted()
             override fun onActivityResumed(activity: Activity) = AppForegroundState.onResumed()
-            override fun onActivityPaused(activity: Activity) = AppForegroundState.onPaused()
-            override fun onActivityStopped(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityStopped(activity: Activity) = AppForegroundState.onStopped()
             override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
             override fun onActivityDestroyed(activity: Activity) = Unit
         })

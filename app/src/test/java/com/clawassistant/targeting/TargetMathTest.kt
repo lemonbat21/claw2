@@ -17,13 +17,13 @@ class TargetMathTest {
         hA = 120.0, a = 200.0, b = 20.0, pA = 20.0, qA = 2.0,
         hB = 100.0, d = 15.0, e = 180.0, pB = 1.5, qB = 18.0,
         tmaxXSec = 3.0, tmaxYSec = 3.0,
-        prizeTapAx = 318.0, prizeTapBx = 285.5
+        prizeTapAx = 318.0, prizeTapBx = 275.5
     )
 
     @Test
     fun solveTargetingRecoversExactTxAndTy() {
         // cA = 120 - 20 - 2 = 98; rA = 318 - 98 = 220 -> 200*1.0 + 20*1.0 = 220
-        // cB = 100 - 1.5 - 18 = 80.5; rB = 285.5 - 80.5 = 205? Wait: 15*1.0 + 180*1.0 = 195 -> PB=275.5
+        // cB = 100 - 1.5 - 18 = 80.5; rB = 275.5 - 80.5 = 195
         val p = fittedProfile().copy(prizeTapBx = 275.5)
         val rows = listOf(
             CalibrationTapRow(1, 1, CameraView.A, 0.6, 1, 0.6, 1, 200.0, 0.6, 0.6, 1, "TEST", 1),
@@ -63,6 +63,26 @@ class TargetMathTest {
         assertEquals(200.0, mid, 1e-6)
         assertEquals(100.0, TargetMath.animatedDotPosition(100.0, 300.0, start, end, 1_200_000_000L, 0.5), 1e-6)
         assertEquals(300.0, TargetMath.animatedDotPosition(100.0, 300.0, start, end, 2_600_000_000L, 0.5), 1e-6)
+    }
+
+    @Test
+    fun singleButtonTargetUsesObservedLimitsAndRejectsImpossibleShortHolds() {
+        val p = fittedProfile().copy(tmaxXSec = null, tmaxYSec = null)
+        val sample = CalibrationTapRow(1, 1, CameraView.A, 1.2, 1, 1.2, 1, 200.0,
+            1.2, 1.2, 1, "TEST", 1)
+        assertFalse(TargetMath.solveTargeting(p, emptyList()).allowed)
+        assertTrue(TargetMath.solveTargeting(p, listOf(sample)).allowed)
+        assertFalse(TargetMath.solveTargeting(p.copy(prizeTapAx = 400.0), listOf(sample)).allowed)
+        val subDeadTime = p.copy(prizeTapAx = 128.0, prizeTapBx = 261.25)
+        assertFalse(TargetMath.solveTargeting(subDeadTime, listOf(sample)).allowed)
+        assertEquals(120.0, TargetMath.predictU(p, CameraView.A, 0.05, 1, 0.0, 0)!!, 1e-6)
+        assertNull(TargetMath.solveTrim(p, 200.0, 200.0))
+    }
+
+    @Test
+    fun almostParallelCamerasAreRejectedEvenWhenTheProductRatioIsOne() {
+        val p = fittedProfile().copy(a = 200.0, b = 0.0, d = 200.0, e = 1.0)
+        assertFalse(TargetMath.solveTargeting(p, emptyList()).allowed)
     }
 
     @Test

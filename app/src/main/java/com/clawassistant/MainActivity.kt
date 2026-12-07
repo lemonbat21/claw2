@@ -3,7 +3,6 @@ package com.clawassistant
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
-import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -12,7 +11,6 @@ import android.os.Looper
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
-import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -23,12 +21,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import com.clawassistant.audio.SoundFx
 import com.clawassistant.calibration.CalibrationSchedule
-import com.clawassistant.calibration.FitMath
 import com.clawassistant.debug.DebugLogStore
 import com.clawassistant.overlay.OverlayService
 import com.clawassistant.press.ClawAccessibilityService
 import com.clawassistant.press.PressEngine
-import com.clawassistant.press.PressMath
 import com.clawassistant.press.PressRecord
 import com.clawassistant.profiles.ButtonAnchor
 import com.clawassistant.profiles.CalibrationTapRow
@@ -45,7 +41,7 @@ import kotlin.math.roundToInt
 
 /**
  * Remastered intuitive 2-tab Console Home ([1] HOME, [2] MODEL & TEST) with
- * clear 1-button (PLAY -> X -> Z + CAM) progress checklist, collapsed permissions
+ * clear single-control progress checklist, collapsed permissions
  * when ready, and generous touch targets.
  */
 class MainActivity : AppCompatActivity() {
@@ -62,37 +58,26 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tabHome: LinearLayout
     private lateinit var tabModel: LinearLayout
 
-    // Tab 1: Home
+    private lateinit var setupTitle: TextView
     private lateinit var checklistText: TextView
-    private lateinit var permStatus: TextView
-    private lateinit var permButtonsRow: LinearLayout
-    private lateinit var permOverlayBtn: TextView
-    private lateinit var permNotifBtn: TextView
-    private lateinit var permAccessBtn: TextView
     private lateinit var overlayBtn: TextView
-    private lateinit var quickAnchorsBtn: TextView
-    private lateinit var quickCalBtn: TextView
-    private lateinit var quickPlayBtn: TextView
+    private lateinit var stopOverlayBtn: TextView
+    private lateinit var notificationBtn: TextView
 
     // Tab 2: Buttons, Press Test & Model
     private lateinit var anchorsTitle: TextView
     private lateinit var anchorsList: LinearLayout
     private lateinit var editAnchorsBtn: TextView
     private lateinit var clearAnchorsBtn: TextView
-    private lateinit var testSelectorRow: LinearLayout
-    private val testAnchorPills = LinkedHashMap<ButtonAnchor, TextView>()
     private lateinit var pressStatus: TextView
     private lateinit var runPressTestBtn: TextView
     private lateinit var pressHistoryList: LinearLayout
     private lateinit var calStatus: TextView
     private lateinit var calModelSummary: TextView
     private lateinit var openCalOverlayBtn: TextView
-    private lateinit var runFitBtn: TextView
     private lateinit var clearCalBtn: TextView
 
     private var activeTab = 0
-    private var selectedTestAnchor = ButtonAnchor.PLAY
-    private var renderedTestAnchors: List<ButtonAnchor> = emptyList()
     private var activeProfile: MachineProfile? = null
     private var profileTaps: List<CalibrationTapRow> = emptyList()
     private var tapsJob: Job? = null
@@ -124,8 +109,11 @@ class MainActivity : AppCompatActivity() {
             repo.observeActiveProfile().collect { profile ->
                 val changed = profile?.id != activeProfile?.id
                 activeProfile = profile
-                if (changed && profile != null) {
+                if (changed) {
                     tapsJob?.cancel()
+                    profileTaps = emptyList()
+                }
+                if (changed && profile != null) {
                     tapsJob = lifecycleScope.launch {
                         repo.observeTaps(profile.id).collect { rows ->
                             profileTaps = rows
@@ -185,9 +173,8 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun requestOverlayPermission() {
-        startActivity(
-            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))
-        )
+        AppForegroundState.openSystemSettings(this,
+            Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
     }
 
     private fun requestNotificationPermission() {
@@ -199,181 +186,102 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun openNotificationSettings() {
-        startActivity(
-            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
-        )
+        AppForegroundState.openSystemSettings(this,
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
     }
 
     private fun openAccessibilitySettings() {
-        startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+        AppForegroundState.openSystemSettings(this, Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
     }
 
     private fun buildUi() {
-        val pad = UiHelpers.dp(this, 14)
+        val pad = UiHelpers.dp(this, 20)
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(HudTheme.BLACK)
             setPadding(pad, pad, pad, pad)
         }
 
-        // 1. Clean top window bar
-        root.addView(UiHelpers.terminalWindowBar(this, "CLAW ASSISTANT V2"))
-
-        // 2. Machine summary card
-        val headerCard = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        val header = LinearLayout(this).apply {
             gravity = Gravity.CENTER_VERTICAL
-            val p = UiHelpers.dp(this@MainActivity, 12)
-            setPadding(p, p, p, p)
-            background = UiHelpers.cardBackground(this@MainActivity)
+            orientation = LinearLayout.HORIZONTAL
         }
-        val mascot = ImageView(this).apply {
-            setImageResource(R.drawable.banana_boy_logo)
-            contentDescription = "Banana Boy mascot"
-            scaleType = ImageView.ScaleType.FIT_CENTER
-            val framePad = UiHelpers.dp(this@MainActivity, 2)
-            setPadding(framePad, framePad, framePad, framePad)
-            background = GradientDrawable().apply {
-                setColor(HudTheme.BANANA_SURFACE)
-                setStroke(UiHelpers.dp(this@MainActivity, 1).coerceAtLeast(1), HudTheme.BANANA_ACCENT)
-                cornerRadius = UiHelpers.dp(this@MainActivity, 4).toFloat()
-            }
-        }
-        headerCard.addView(mascot, LinearLayout.LayoutParams(UiHelpers.dp(this, 52), UiHelpers.dp(this, 52)).apply {
-            marginEnd = UiHelpers.dp(this@MainActivity, 12)
+        header.addView(UiHelpers.label(this, "Claw Assistant", 27f, bold = true),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        header.addView(UiHelpers.smallButton(this, "Settings", 13f) {
+            startActivity(Intent(this, SettingsActivity::class.java))
         })
+        root.addView(header)
 
-        val headerTextCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        profileChip = UiHelpers.label(this, "Machine: Default ▾", HudTheme.SP_CARD_TITLE, bold = true).apply {
-            isClickable = true
-            UiHelpers.attachPressAnimation(this)
-            setOnClickListener {
-                SoundFx.play(SoundFx.Effect.JUMP)
-                startActivity(Intent(this@MainActivity, TemplatesActivity::class.java))
-            }
-        }
-        readinessStrip = UiHelpers.label(this, "", HudTheme.SP_CAPTION, color = HudTheme.GREEN_SOFT)
-        scoreBadge = UiHelpers.label(this, "", HudTheme.SP_CAPTION, bold = true)
-        headerTextCol.addView(profileChip)
-        headerTextCol.addView(readinessStrip, UiHelpers.fullWidth(this, 3))
-        headerTextCol.addView(scoreBadge, UiHelpers.fullWidth(this, 2))
-        headerCard.addView(headerTextCol, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        root.addView(headerCard, UiHelpers.fullWidth(this, 10))
-
-        // 3. Clean 2-tab workspace switcher
         val tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val tabLabels = listOf("HOME & OVERLAY", "MODEL & TEST")
         tabButtons.clear()
-        tabLabels.forEachIndexed { idx, label ->
-            val btn = UiHelpers.smallButton(this, label, 12f, SoundFx.Effect.TOGGLE) {
-                switchTab(idx)
-            }.apply { minHeight = UiHelpers.dp(this@MainActivity, 46) }
-            tabButtons += btn
-            tabBar.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx > 0) marginStart = UiHelpers.dp(this@MainActivity, 8)
-            })
+        listOf("Play", "Advanced").forEachIndexed { idx, label ->
+            val button = UiHelpers.smallButton(this, label, 14f, SoundFx.Effect.TOGGLE) { switchTab(idx) }
+            tabButtons += button
+            tabBar.addView(button, rowWeightParams(start = idx > 0, end = idx == 0))
         }
-        root.addView(tabBar, UiHelpers.fullWidth(this, 10))
+        root.addView(tabBar, UiHelpers.fullWidth(this, 18))
 
-        // 4. Scrollable tab body
-        val bodyContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         tabHome = buildHomeTab()
         tabModel = buildModelTab()
-        bodyContainer.addView(tabHome)
-        bodyContainer.addView(tabModel)
-
+        body.addView(tabHome)
+        body.addView(tabModel)
         val scroll = ScrollView(this).apply {
             isFillViewport = true
-            addView(bodyContainer)
+            addView(body)
         }
         root.addView(scroll, LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ).apply {
-            topMargin = UiHelpers.dp(this@MainActivity, 10)
-            bottomMargin = UiHelpers.dp(this@MainActivity, 10)
-        })
-
-        // 5. Clean bottom navigation bar
-        val dock = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        val dockItems = listOf(
-            "PROFILES" to { startActivity(Intent(this, TemplatesActivity::class.java)) },
-            "TUNING" to {
-                activeProfile?.id?.let { id ->
-                    startActivity(Intent(this, ProfileEditActivity::class.java).putExtra(ProfileEditActivity.EXTRA_PROFILE_ID, id))
-                } ?: toast("Profile loading…")
-            },
-            "SETTINGS" to { startActivity(Intent(this, SettingsActivity::class.java)) },
-            "LOGS" to { startActivity(Intent(this, DebugLogsActivity::class.java)) }
-        )
-        dockItems.forEachIndexed { idx, (label, click) ->
-            val btn = UiHelpers.smallButton(this, label, 11.5f, SoundFx.Effect.CLICK, click).apply {
-                minHeight = UiHelpers.dp(this@MainActivity, 46)
-                val pH = UiHelpers.dp(this@MainActivity, 4)
-                setPadding(pH, UiHelpers.dp(this@MainActivity, 8), pH, UiHelpers.dp(this@MainActivity, 8))
-            }
-            dock.addView(btn, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx > 0) marginStart = UiHelpers.dp(this@MainActivity, 6)
-            })
-        }
-        root.addView(dock)
-
+        ).apply { topMargin = UiHelpers.dp(this@MainActivity, 14) })
         setContentView(root)
         switchTab(activeTab, animate = false)
     }
 
     private fun buildHomeTab(): LinearLayout = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-
-        // Permissions card
-        val permCard = UiHelpers.sectionCard(this@MainActivity, "PERMISSIONS") { body ->
-            permStatus = UiHelpers.label(this@MainActivity, "", HudTheme.SP_BODY, bold = true)
-            body.addView(permStatus)
-
-            permButtonsRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            permOverlayBtn = UiHelpers.smallButton(this@MainActivity, "OVERLAY", 11.5f) { requestOverlayPermission() }
-            permNotifBtn = UiHelpers.smallButton(this@MainActivity, "NOTIFS", 11.5f) { requestNotificationPermission() }
-            permAccessBtn = UiHelpers.smallButton(this@MainActivity, "ACCESS", 11.5f) { openAccessibilitySettings() }
-            permButtonsRow.addView(permOverlayBtn, rowWeightParams(end = true))
-            permButtonsRow.addView(permNotifBtn, rowWeightParams(start = true, end = true))
-            permButtonsRow.addView(permAccessBtn, rowWeightParams(start = true))
-            body.addView(permButtonsRow, UiHelpers.fullWidth(this@MainActivity, 10))
+        val next = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            background = UiHelpers.cardBackground(this@MainActivity)
+            val padding = UiHelpers.dp(this@MainActivity, 18)
+            setPadding(padding, padding, padding, padding)
         }
-        addView(permCard)
+        setupTitle = UiHelpers.label(this@MainActivity, "", 22f, bold = true)
+        checklistText = UiHelpers.label(this@MainActivity, "", 15f, color = HudTheme.GREEN_SOFT)
+        next.addView(setupTitle)
+        next.addView(checklistText, UiHelpers.fullWidth(this@MainActivity, 8))
+        overlayBtn = UiHelpers.actionButton(this@MainActivity, "") { performSetupStep() }
+        next.addView(overlayBtn, UiHelpers.fullWidth(this@MainActivity, 16))
+        addView(next)
 
-        // Overlay launcher + quick shortcuts
-        val launchCard = UiHelpers.sectionCard(
-            this@MainActivity,
-            "FLOATING OVERLAY",
-            "1-Button flow: PLAY -> hold X -> release turns into Z -> release drops."
-        ) { body ->
-            overlayBtn = UiHelpers.actionButton(this@MainActivity, "", SoundFx.Effect.POWER_ON) {
-                toggleOverlay()
-            }.apply { minHeight = UiHelpers.dp(this@MainActivity, 56) }
-            body.addView(overlayBtn)
+        addView(UiHelpers.sectionCard(this@MainActivity, "Machine profile") { body ->
+            profileChip = UiHelpers.label(this@MainActivity, "", 17f, bold = true)
+            readinessStrip = UiHelpers.label(this@MainActivity, "", 13f, color = HudTheme.GREEN_SOFT)
+            scoreBadge = UiHelpers.label(this@MainActivity, "", 13f)
+            body.addView(profileChip)
+            body.addView(readinessStrip, UiHelpers.fullWidth(this@MainActivity, 4))
+            body.addView(scoreBadge, UiHelpers.fullWidth(this@MainActivity, 4))
+            body.addView(UiHelpers.smallButton(this@MainActivity, "Manage profiles", 13f) {
+                startActivity(Intent(this@MainActivity, TemplatesActivity::class.java))
+            }, UiHelpers.fullWidth(this@MainActivity, 10))
+        }, UiHelpers.fullWidth(this@MainActivity, 12))
 
-            val quickRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            quickAnchorsBtn = UiHelpers.smallButton(this@MainActivity, "BUTTONS", 12f, SoundFx.Effect.JUMP) {
-                launchEditAnchorsOnOverlay()
-            }
-            quickCalBtn = UiHelpers.smallButton(this@MainActivity, "CALIBRATE", 12f, SoundFx.Effect.JUMP) {
-                launchCalibrationOnOverlay()
-            }
-            quickPlayBtn = UiHelpers.smallButton(this@MainActivity, "AIM / PLAY", 12f, SoundFx.Effect.CONFIRM) {
-                launchPlayOnOverlay()
-            }
-            quickRow.addView(quickAnchorsBtn, rowWeightParams(end = true))
-            quickRow.addView(quickCalBtn, rowWeightParams(start = true, end = true))
-            quickRow.addView(quickPlayBtn, rowWeightParams(start = true))
-            body.addView(quickRow, UiHelpers.fullWidth(this@MainActivity, 10))
+        stopOverlayBtn = UiHelpers.smallButton(this@MainActivity, "Stop overlay", 13f) {
+            OverlayService.stop(this@MainActivity)
+            handler.postDelayed(::refresh, 250)
         }
-        addView(launchCard, UiHelpers.fullWidth(this@MainActivity, 10))
+        addView(stopOverlayBtn, UiHelpers.fullWidth(this@MainActivity, 12))
+    }
 
-        // Visual 3-step setup checklist
-        val guideCard = UiHelpers.sectionCard(this@MainActivity, "QUICK CHECKLIST") { body ->
-            checklistText = UiHelpers.label(this@MainActivity, "", HudTheme.SP_BODY, color = HudTheme.GREEN_SOFT)
-            body.addView(checklistText)
+    private fun performSetupStep() {
+        when {
+            !overlayGranted() -> requestOverlayPermission()
+            !accessibilityConnected && !PressEngine.isServiceReady() -> openAccessibilitySettings()
+            activeProfile == null -> Unit
+            activeProfile?.requiredAnchorsPlaced() != true -> launchEditAnchorsOnOverlay()
+            activeProfile?.isModelFitted() != true -> launchCalibrationOnOverlay()
+            else -> launchPlayOnOverlay()
         }
-        addView(guideCard, UiHelpers.fullWidth(this@MainActivity, 10))
     }
 
     private fun buildModelTab(): LinearLayout = LinearLayout(this).apply {
@@ -381,8 +289,7 @@ class MainActivity : AppCompatActivity() {
 
         val anchorsCard = UiHelpers.sectionCard(
             this@MainActivity,
-            "GAME BUTTON PINS",
-            "Only your active game buttons are shown."
+            "Control placement"
         ) { body ->
             anchorsTitle = UiHelpers.label(this@MainActivity, "", HudTheme.SP_CAPTION, bold = true)
             body.addView(anchorsTitle)
@@ -390,10 +297,10 @@ class MainActivity : AppCompatActivity() {
             body.addView(anchorsList, UiHelpers.fullWidth(this@MainActivity, 6))
 
             val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            editAnchorsBtn = UiHelpers.smallButton(this@MainActivity, "EDIT IN OVERLAY", 12f, SoundFx.Effect.JUMP) {
+            editAnchorsBtn = UiHelpers.smallButton(this@MainActivity, "Place controls", 12f, SoundFx.Effect.JUMP) {
                 launchEditAnchorsOnOverlay()
             }
-            clearAnchorsBtn = UiHelpers.smallButton(this@MainActivity, "CLEAR PINS", 12f, SoundFx.Effect.BACK) {
+            clearAnchorsBtn = UiHelpers.smallButton(this@MainActivity, "Clear controls", 12f, SoundFx.Effect.BACK) {
                 confirmClearAnchors()
             }
             row.addView(editAnchorsBtn, rowWeightParams(end = true))
@@ -404,17 +311,15 @@ class MainActivity : AppCompatActivity() {
 
         val pressCard = UiHelpers.sectionCard(
             this@MainActivity,
-            "PRESS ACCURACY TEST",
+            "Gesture timing",
             "Checks Accessibility hold timing (±40ms target)."
         ) { body ->
             pressStatus = UiHelpers.label(this@MainActivity, "", HudTheme.SP_CAPTION, bold = true)
             body.addView(pressStatus)
 
-            testSelectorRow = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            body.addView(testSelectorRow, UiHelpers.fullWidth(this@MainActivity, 8))
-
-            runPressTestBtn = UiHelpers.actionButton(this@MainActivity, "", SoundFx.Effect.CLICK) {
-                runPressTest(selectedTestAnchor)
+            runPressTestBtn = UiHelpers.actionButton(this@MainActivity, "Open test controls in game") {
+                OverlayService.openToolsPanel(this@MainActivity)
+                moveTaskToBack(true)
             }
             body.addView(runPressTestBtn, UiHelpers.fullWidth(this@MainActivity, 8))
 
@@ -425,31 +330,40 @@ class MainActivity : AppCompatActivity() {
 
         val modelCard = UiHelpers.sectionCard(
             this@MainActivity,
-            "TWO-CAMERA MODEL",
-            "Hold-second speed, dead time, wall limits, & wobble."
+            "Calibration data",
+            "Review measured movement and travel limits."
         ) { body ->
             calStatus = UiHelpers.label(this@MainActivity, "", HudTheme.SP_CAPTION, bold = true)
             body.addView(calStatus)
             calModelSummary = UiHelpers.label(this@MainActivity, "", HudTheme.SP_BODY, color = HudTheme.GREEN_SOFT)
             body.addView(calModelSummary, UiHelpers.fullWidth(this@MainActivity, 8))
 
-            openCalOverlayBtn = UiHelpers.actionButton(this@MainActivity, "OPEN CALIBRATION WIZARD", SoundFx.Effect.JUMP) {
+            openCalOverlayBtn = UiHelpers.actionButton(this@MainActivity, "Open calibration", SoundFx.Effect.JUMP) {
                 launchCalibrationOnOverlay()
             }
             body.addView(openCalOverlayBtn, UiHelpers.fullWidth(this@MainActivity, 10))
 
-            val row = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.HORIZONTAL }
-            runFitBtn = UiHelpers.smallButton(this@MainActivity, "RUN FIT", 12f, SoundFx.Effect.SPARKLE) {
-                runFitFromApp()
-            }
-            clearCalBtn = UiHelpers.smallButton(this@MainActivity, "RESET MODEL", 12f, SoundFx.Effect.BACK) {
+            clearCalBtn = UiHelpers.smallButton(this@MainActivity, "Reset calibration", 12f, SoundFx.Effect.BACK) {
                 confirmClearCalibration()
             }
-            row.addView(runFitBtn, rowWeightParams(end = true))
-            row.addView(clearCalBtn, rowWeightParams(start = true))
-            body.addView(row, UiHelpers.fullWidth(this@MainActivity, 8))
+            body.addView(clearCalBtn, UiHelpers.fullWidth(this@MainActivity, 8))
         }
         addView(modelCard, UiHelpers.fullWidth(this@MainActivity, 10))
+        addView(UiHelpers.sectionCard(this@MainActivity, "Utilities") { body ->
+            body.addView(UiHelpers.smallButton(this@MainActivity, "Edit current profile", 13f) {
+                activeProfile?.id?.let { id ->
+                    startActivity(Intent(this@MainActivity, ProfileEditActivity::class.java)
+                        .putExtra(ProfileEditActivity.EXTRA_PROFILE_ID, id))
+                }
+            }, UiHelpers.fullWidth(this@MainActivity, 0))
+            body.addView(UiHelpers.smallButton(this@MainActivity, "Open event log", 13f) {
+                startActivity(Intent(this@MainActivity, DebugLogsActivity::class.java))
+            }, UiHelpers.fullWidth(this@MainActivity, 8))
+            notificationBtn = UiHelpers.smallButton(this@MainActivity, "Enable overlay notification", 13f) {
+                requestNotificationPermission()
+            }
+            body.addView(notificationBtn, UiHelpers.fullWidth(this@MainActivity, 8))
+        }, UiHelpers.fullWidth(this@MainActivity, 12))
     }
 
     private fun switchTab(index: Int, animate: Boolean = true) {
@@ -468,87 +382,46 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun rebuildTestSelectorIfNeeded(anchors: List<ButtonAnchor>) {
-        if (renderedTestAnchors == anchors) return
-        renderedTestAnchors = anchors
-        if (selectedTestAnchor !in anchors && anchors.isNotEmpty()) {
-            selectedTestAnchor = anchors.first()
-        }
-        testSelectorRow.removeAllViews()
-        testAnchorPills.clear()
-        anchors.forEachIndexed { idx, anchor ->
-            val pill = UiHelpers.smallButton(this, anchor.shortLabel, 11.5f, SoundFx.Effect.TOGGLE) {
-                selectedTestAnchor = anchor
-                refresh()
-            }.apply {
-                minHeight = UiHelpers.dp(this@MainActivity, 42)
-                val p = UiHelpers.dp(this@MainActivity, 4)
-                setPadding(p, p, p, p)
-            }
-            testAnchorPills[anchor] = pill
-            testSelectorRow.addView(pill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                if (idx > 0) marginStart = UiHelpers.dp(this@MainActivity, 4)
-            })
-        }
-    }
-
     private fun refresh() {
         if (!::overlayBtn.isInitialized) return
         val profile = activeProfile
-        val visibleAnchors = profile?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY, ButtonAnchor.CAMERA_SWITCH)
+        val visibleAnchors = profile?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY)
         val placed = profile?.placedAnchorCount() ?: 0
         val total = visibleAnchors.size
         val ovOk = overlayGranted()
-        val notifOk = notificationsGranted()
         val accOk = accessibilityConnected || PressEngine.isServiceReady()
         val running = OverlayService.isRunning
-
-        profileChip.text = "Machine: ${profile?.name ?: "--"} ▾"
-        val modeTag = if (profile?.singleButtonMode != false) "1-Btn" else "Multi-Btn"
-        readinessStrip.text = "$modeTag · Buttons $placed/$total · Overlay ${if (running) "ON" else "OFF"}"
-
-        val scoreStr = formatScore(profile)
-        scoreBadge.text = scoreStr
-        scoreBadge.setTextColor(if (profile?.calibrationScore != null) HudTheme.CYAN else HudTheme.GREEN)
-
-        // Checklist
         val btnDone = profile?.requiredAnchorsPlaced() == true
-        val prizeDone = profile?.prizeTapAx != null && profile.prizeTapBx != null
-        val wallDone = profile?.tmaxXSec != null && profile.tmaxYSec != null
         val fitDone = profile?.isModelFitted() == true
-        val nextPrompt = when {
-            !ovOk || !notifOk || !accOk -> "NEXT: Grant missing permissions above."
-            !running -> "NEXT: Tap START FLOATING HUD, then open your game."
-            !btnDone -> "NEXT: Tap BUTTONS and drag PLAY/X/Z + CAM onto game."
-            !prizeDone || !wallDone || !fitDone -> "NEXT: Tap CALIBRATE on the HUD for the 5-step setup."
-            else -> "NEXT: Ready! Tap AIM / PLAY on the HUD to shoot."
-        }
-        checklistText.text = buildString {
-            append("$nextPrompt\n\n")
-            append("${mark(btnDone)} 1. Place Buttons ($placed/$total)\n")
-            append("${mark(prizeDone)} 2. Mark Prize in Cam 1 & Cam 2\n")
-            append("${mark(wallDone)} 3. Measure Wall Limits (Tmax X/Z)\n")
-            append("${mark(fitDone)} 4. 3 Calibration Rounds + Fit")
-        }
 
-        val allPerms = ovOk && notifOk && accOk
-        permStatus.text = if (allPerms) "✓ All permissions ready" else "Grant missing permissions:"
-        permStatus.setTextColor(if (allPerms) HudTheme.GREEN else HudTheme.AMBER)
-        permButtonsRow.visibility = if (allPerms) View.GONE else View.VISIBLE
-        UiHelpers.setButtonEnabled(permOverlayBtn, !ovOk)
-        UiHelpers.setButtonEnabled(permNotifBtn, !notifOk)
-        UiHelpers.setButtonEnabled(permAccessBtn, !accOk)
+        profileChip.text = profile?.name ?: "Loading…"
+        readinessStrip.text = if (profile?.singleButtonMode != false) "One button for Play, X, and Z" else "Separate game controls"
+        scoreBadge.text = formatScore(profile)
+        scoreBadge.setTextColor(if (fitDone) HudTheme.CYAN else HudTheme.GREEN_SOFT)
 
-        overlayBtn.text = if (running) "■ STOP FLOATING HUD" else "► START FLOATING HUD"
-        UiHelpers.setButtonEnabled(overlayBtn, ovOk && notifOk)
-        UiHelpers.setButtonEnabled(quickAnchorsBtn, running)
-        UiHelpers.setButtonEnabled(quickCalBtn, running && accOk)
-        UiHelpers.setButtonEnabled(quickPlayBtn, running && accOk && fitDone)
-        UiHelpers.setButtonEnabled(editAnchorsBtn, running)
-        UiHelpers.setButtonEnabled(openCalOverlayBtn, running && accOk)
+        val step = when {
+            !ovOk -> Triple("Show controls over your game", "Allow Claw Assistant to display its floating controls.",
+                "Allow overlay")
+            !accOk -> Triple("Enable game control", "In Android Accessibility, turn on Claw Assistant so it can hold the game button.",
+                "Open Accessibility")
+            !btnDone -> Triple("Place the game control", "Open your game, then tap directly on its Play button to place the pin.",
+                "Place control")
+            !fitDone -> Triple("Calibrate in one game", "Hold each direction to the end of travel and mark the claw when prompted.",
+                "Open calibration")
+            else -> Triple("Ready to play", "Open the game and mark a prize in both camera views.",
+                "Aim & play")
+        }
+        setupTitle.text = step.first
+        checklistText.text = step.second
+        overlayBtn.text = step.third
+        UiHelpers.setButtonEnabled(overlayBtn, profile != null || !ovOk || !accOk)
+        stopOverlayBtn.visibility = if (running) View.VISIBLE else View.GONE
+        notificationBtn.visibility = if (notificationsGranted()) View.GONE else View.VISIBLE
+        UiHelpers.setButtonEnabled(editAnchorsBtn, ovOk)
+        UiHelpers.setButtonEnabled(openCalOverlayBtn, ovOk && accOk)
 
         // Tab 2: Visible anchors & press check
-        anchorsTitle.text = "PLACED PINS: $placed OF $total"
+        anchorsTitle.text = "Placed controls · $placed of $total"
         anchorsList.removeAllViews()
         for (anchor in visibleAnchors) {
             val pt = profile?.anchorPoint(anchor)
@@ -566,21 +439,16 @@ class MainActivity : AppCompatActivity() {
         }
         UiHelpers.setButtonEnabled(clearAnchorsBtn, placed > 0)
 
-        rebuildTestSelectorIfNeeded(visibleAnchors)
-        testAnchorPills.forEach { (anchor, pill) ->
-            UiHelpers.setPillSelected(pill, anchor == selectedTestAnchor)
-        }
-        val holdSec = profile?.pressTestHoldSec ?: 1.0
-        val tolMs = profile?.pressAccuracyTargetMs ?: 40
-        val anchorSet = profile?.anchorPoint(selectedTestAnchor) != null
-        runPressTestBtn.text = "TEST ${selectedTestAnchor.shortLabel} (${ProfileRules.formatNumber(holdSec)}s)"
-        UiHelpers.setButtonEnabled(runPressTestBtn, accOk && anchorSet)
+        val anchorSet = placed > 0
+        val hold = ProfileRules.formatNumber(profile?.pressTestHoldSec ?: 1.0)
+        val tolerance = profile?.pressAccuracyTargetMs ?: 40
+        UiHelpers.setButtonEnabled(runPressTestBtn, ovOk && accOk && anchorSet)
         pressStatus.text = when {
-            !accOk -> "Enable Accessibility Service to test presses."
-            !anchorSet -> "Place ${selectedTestAnchor.displayName} in overlay first."
-            else -> "Target tolerance: ±$tolMs ms"
+            !ovOk || !accOk -> "Finish setup on the Play tab to enable gesture tests."
+            !anchorSet -> "Place a control pin first."
+            else -> "Test hold: ${hold}s · Tolerance: ±${tolerance}ms"
         }
-        pressStatus.setTextColor(if (accOk && anchorSet) HudTheme.GREEN else HudTheme.AMBER)
+        pressStatus.setTextColor(if (ovOk && accOk && anchorSet) HudTheme.GREEN else HudTheme.AMBER)
 
         pressHistoryList.removeAllViews()
         if (pressHistory.isEmpty()) {
@@ -617,11 +485,8 @@ class MainActivity : AppCompatActivity() {
                 append("Prize : W=${fmt(profile.prizeWidthPx)}px  P1=${fmt(profile.prizeTapAx)}  P2=${fmt(profile.prizeTapBx)}")
             }
         } else ""
-        UiHelpers.setButtonEnabled(runFitBtn, profileTaps.count { !it.dropped } >= 12)
-        UiHelpers.setButtonEnabled(clearCalBtn, profileTaps.isNotEmpty() || fitDone || profile?.tmaxXSec != null || prizeDone)
+        UiHelpers.setButtonEnabled(clearCalBtn, profileTaps.isNotEmpty() || fitDone || profile?.tmaxXSec != null || profile?.prizeTapAx != null)
     }
-
-    private fun mark(ok: Boolean): String = if (ok) "✓" else "○"
 
     private fun formatScore(p: MachineProfile?): String = when {
         p?.calibrationScore != null && p.wobbleSigmaPx != null ->
@@ -630,71 +495,26 @@ class MainActivity : AppCompatActivity() {
             String.format(Locale.US, "Score: %.1f/10", p.calibrationScore)
         p?.wobbleSigmaPx != null ->
             String.format(Locale.US, "Wobble: ± %.0f px", p.wobbleSigmaPx)
-        else -> "Not calibrated yet"
+        p?.isModelFitted() == true -> "Ready · score pending"
+        else -> "Calibration needed"
     }
 
     private fun launchEditAnchorsOnOverlay() {
-        if (!OverlayService.isRunning) {
-            toast("Start the floating HUD first.")
-            return
-        }
         OverlayService.setEditAnchorsMode(this, true)
         moveTaskToBack(true)
     }
 
     private fun launchCalibrationOnOverlay() {
-        if (!OverlayService.isRunning) {
-            toast("Start the floating HUD first.")
-            return
-        }
         OverlayService.openCalibrationPanel(this)
         moveTaskToBack(true)
     }
 
     private fun launchPlayOnOverlay() {
-        if (!OverlayService.isRunning) {
-            toast("Start the floating HUD first.")
-            return
-        }
         OverlayService.openPlayPanel(this)
         moveTaskToBack(true)
     }
 
     private fun fmt(v: Double?): String = ProfileRules.formatNumber(v)
-
-    private fun runFitFromApp() {
-        val profile = activeProfile ?: return
-        lifecycleScope.launch {
-            val repo = Profiles.get(this@MainActivity)
-            val rows = repo.getTaps(profile.id)
-            val res = FitMath.fitBoth(rows, profile)
-            if (res.fitA == null || res.fitB == null) {
-                toast(listOfNotNull(res.errorA, res.errorB).joinToString("\n"))
-                return@launch
-            }
-            if (res.modelError != null) {
-                toast(res.modelError)
-                DebugLogStore.warning(this@MainActivity, "FIT_REJECTED", res.modelError)
-                return@launch
-            }
-            if (res.fitA.outlierRowIds.isNotEmpty() || res.fitB.outlierRowIds.isNotEmpty()) {
-                toast("Outliers detected — open HUD CALIBRATE -> RUN FIT to review.")
-                return@launch
-            }
-            val updated = profile.copy(
-                hA = res.fitA.h, a = res.fitA.a, b = res.fitA.b, pA = res.fitA.p, qA = res.fitA.q,
-                hB = res.fitB.h, d = res.fitB.a, e = res.fitB.b, pB = res.fitB.p, qB = res.fitB.q,
-                calibrationScore = res.scoreOutOf10
-            )
-            repo.update(updated)
-            res.warnings.forEach { w ->
-                DebugLogStore.warning(this@MainActivity, "FIT_WARN", w)
-                toast(w)
-            }
-            SoundFx.play(SoundFx.Effect.FANFARE)
-            toast("Model fitted cleanly.")
-        }
-    }
 
     private fun confirmClearCalibration() {
         val profile = activeProfile ?: return
@@ -709,43 +529,6 @@ class MainActivity : AppCompatActivity() {
                 DebugLogStore.info(this@MainActivity, "Cleared calibration", profile.name)
             }
         }
-    }
-
-    private fun runPressTest(anchor: ButtonAnchor) {
-        val profile = activeProfile ?: return
-        val point = profile.anchorPoint(anchor)
-        if (point == null) {
-            toast("${anchor.displayName} is not placed yet.")
-            return
-        }
-        val durationMs = PressMath.secondsToMillis(profile.pressTestHoldSec)
-        PressEngine.press(
-            context = this,
-            anchor = anchor,
-            point = point,
-            durationMs = durationMs,
-            targetToleranceMs = profile.pressAccuracyTargetMs
-        ) { rec ->
-            runOnUiThread {
-                if (rec.withinTarget) SoundFx.play(SoundFx.Effect.CONFIRM)
-                else SoundFx.play(SoundFx.Effect.BACK)
-                refresh()
-            }
-        }
-    }
-
-    private fun toggleOverlay() {
-        if (!overlayGranted() || !notificationsGranted()) {
-            toast("Allow Display over other apps and Notifications first.")
-            return
-        }
-        if (OverlayService.isRunning) {
-            SoundFx.play(SoundFx.Effect.BACK)
-            OverlayService.stop(this)
-        } else {
-            OverlayService.start(this)
-        }
-        handler.postDelayed({ refresh() }, 350)
     }
 
     private fun confirmClearAnchors() {

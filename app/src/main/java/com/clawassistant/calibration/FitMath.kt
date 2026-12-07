@@ -8,9 +8,9 @@ import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 enum class TapTargetMode(val label: String) {
-    FEATURE("FEATURE"),
-    LEFT_EDGE("L-EDGE"),
-    RIGHT_EDGE("R-EDGE")
+    FEATURE("Cable"),
+    LEFT_EDGE("Left"),
+    RIGHT_EDGE("Right")
 }
 
 enum class FitQuality(val label: String) {
@@ -34,7 +34,7 @@ data class CameraFit(
     val quality: FitQuality = FitQuality.FULL_OLS
 ) {
     fun predict(sx: Double, nx: Int, sy: Double, ny: Int): Double =
-        h + a * sx - p * nx + b * sy - q * ny
+        h + FitMath.axisDisplacement(a, p, sx, nx) + FitMath.axisDisplacement(b, q, sy, ny)
 
     fun effectiveIntercept(): Double = h - p - q
 }
@@ -64,6 +64,20 @@ object FitMath {
     private const val PIVOT_EPS = 1e-10
     private const val EPS_ABS_RESIDUAL = 1e-3
 
+    /** Uses the clipped press law for the observed one-hold stages. */
+    fun axisDisplacement(slope: Double, offset: Double, seconds: Double, presses: Int): Double {
+        if (presses <= 0) return 0.0
+        val linear = slope * seconds - offset * presses
+        return if (linear * slope > 0.0) linear else 0.0
+    }
+
+    fun cameraSeparation(a: Double, b: Double, d: Double, e: Double): Double? {
+        val angle = normalizedCameraDeterminant(a, b, d, e) ?: return null
+        val products = abs(a * e) + abs(b * d)
+        if (products <= PIVOT_EPS) return null
+        return minOf(angle, abs(a * e - b * d) / products)
+    }
+
     /** Edge + Ruler adjustment (Part 3 / B.13). Uses horizontal screen coordinate u only. */
     fun applyEdgeRuler(tapX: Double, mode: TapTargetMode, clawWidthPx: Double?): Double? = when (mode) {
         TapTargetMode.FEATURE -> tapX
@@ -83,6 +97,17 @@ object FitMath {
         return sqrt(sumSq / (movementsPx.size - 1))
     }
 
+    /** Spread of endpoint positions for identical programmed moves in independent rounds. */
+    fun repeatWobble(rows: List<CalibrationTapRow>): Double? {
+        val spreads = rows.filter { !it.dropped && it.nxCount == 1 && it.nyCount in 0..1 }
+            .groupBy { Triple(it.camera, roundKey(it.sxSec), roundKey(it.sySec)) }
+            .values.mapNotNull { samples ->
+                val repeats = samples.distinctBy { it.roundId }
+                if (repeats.size >= 3) computeWobbleSigma(repeats.map { it.uPx }) else null
+            }
+        return spreads.takeIf { it.isNotEmpty() }?.let(::median)
+    }
+
     /** D6 RMS over the newest N pooled residuals across both cameras. */
     fun computeRms(residualsPx: List<Double>, windowSize: Int): Double? {
         if (residualsPx.isEmpty() || windowSize <= 0) return null
@@ -98,17 +123,30 @@ object FitMath {
         return raw.coerceIn(0.0, 10.0)
     }
 
+    /** Normalizes each verified miss to its own prize width before pooling the window. */
+    fun verifiedScore(rows: List<CalibrationTapRow>, profile: MachineProfile): Double? {
+        val misses = rows.asSequence().filter { !it.dropped }.mapNotNull { row ->
+            val width = row.predictionPrizeWidthPx ?: profile.prizeWidthPx
+            val miss = row.predictionMissPx
+            if (width == null || width <= 0.0 || miss == null) null else miss / width
+        }.toList()
+        return computeScore(computeRms(misses, profile.scoreWindowSize), 1.0)
+    }
+
     /**
      * Normalized determinant of the two camera axis-slope rows.
      * Values near zero mean both views project X and Z in nearly the same direction.
      */
-    fun normalizedCameraDeterminant(fitA: CameraFit, fitB: CameraFit): Double? {
-        val normA = sqrt(fitA.a * fitA.a + fitA.b * fitA.b)
-        val normB = sqrt(fitB.a * fitB.a + fitB.b * fitB.b)
+    fun normalizedCameraDeterminant(fitA: CameraFit, fitB: CameraFit): Double? =
+        normalizedCameraDeterminant(fitA.a, fitA.b, fitB.a, fitB.b)
+
+    private fun normalizedCameraDeterminant(a: Double, b: Double, d: Double, e: Double): Double? {
+        val normA = kotlin.math.hypot(a, b)
+        val normB = kotlin.math.hypot(d, e)
         if (!normA.isFinite() || !normB.isFinite() || normA <= PIVOT_EPS || normB <= PIVOT_EPS) {
             return null
         }
-        val determinant = abs(fitA.a * fitB.b - fitA.b * fitB.a)
+        val determinant = abs(a * e - b * d)
         return (determinant / (normA * normB)).takeIf { it.isFinite() }
     }
 
@@ -153,7 +191,8 @@ object FitMath {
     fun fitCameraProgressive(
         camera: CameraView,
         allRows: List<CalibrationTapRow>,
-        outlierMultiplier: Double
+        outlierMultiplier: Double,
+        checkOutliers: Boolean = true
     ): Pair<CameraFit?, String?> {
         val active = allRows.filter { it.camera == camera && !it.dropped }
         val homeRows = active.filter { it.nxCount == 0 && it.nyCount == 0 }
@@ -175,11 +214,8 @@ object FitMath {
             xLengths.size >= MIN_DISTINCT_LENGTHS &&
             yLengths.size >= MIN_DISTINCT_LENGTHS
         ) {
-            val (full, err) = solveFullOls(camera, movingRows, outlierMultiplier)
+            val (full, _) = solveFullOls(camera, active, outlierMultiplier, checkOutliers)
             if (full != null) return full to null
-            if (err != null && movingRows.size >= MIN_ROWS_PER_CAMERA) {
-                // Fall through to 2D plane if OLS matrix was rank-deficient in nx/ny
-            }
         }
 
         // Progressive 2D plane fit when >=3 points (including optional home rows) have non-collinear (Sx, Sy)
@@ -209,80 +245,21 @@ object FitMath {
                     residualsByRowId = residuals,
                     outlierRowIds = emptyList(),
                     medianAbsResidual = medAbs,
-                    quality = FitQuality.PARTIAL_PLANE
+                    quality = if (combined.size == 3 && homeRows.size == 1 &&
+                        movingRows.any { it.nyCount == 0 } && movingRows.any { it.nyCount > 0 }
+                    ) FitQuality.SINGLE_CAPTURE else FitQuality.PARTIAL_PLANE
                 ) to null
             }
         }
 
-        // 2+ varied moving captures without home: fit primary axis per camera (A->X, B->Z)
-        if (movingRows.size >= 2) {
-            val primaryCoords = movingRows.map { r -> if (camera == CameraView.A) r.sxSec else r.sySec }
-            if (primaryCoords.distinctBy { roundKey(it) }.size >= 2) {
-                val design1d = Array(movingRows.size) { i -> doubleArrayOf(1.0, primaryCoords[i]) }
-                val u = DoubleArray(movingRows.size) { i -> movingRows[i].uPx }
-                val c = solveOrdinaryLeastSquares(design1d, u)
-                if (c != null) {
-                    val a = if (camera == CameraView.A) c[1] else 0.0
-                    val b = if (camera == CameraView.B) c[1] else 0.0
-                    val residuals = LinkedHashMap<Long, Double>(movingRows.size)
-                    for (r in movingRows) {
-                        residuals[r.id] = r.uPx - (c[0] + a * r.sxSec + b * r.sySec)
-                    }
-                    return CameraFit(
-                        camera = camera,
-                        h = c[0],
-                        a = a,
-                        b = b,
-                        p = 0.0,
-                        q = 0.0,
-                        nxSeparable = false,
-                        nySeparable = false,
-                        residualsByRowId = residuals,
-                        outlierRowIds = emptyList(),
-                        medianAbsResidual = median(residuals.values.map { abs(it) }),
-                        quality = FitQuality.PARTIAL_PLANE
-                    ) to null
-                }
-            }
-        }
-
-        // Minimum 1-capture mode: 1 idle home tap + 1 moving round (X + Z)
-        if (homeRows.isNotEmpty() && movingRows.isNotEmpty()) {
-            val h = homeRows.map { it.uPx }.average()
-            val sample = movingRows.last()
-            val primarySec = if (camera == CameraView.A) sample.sxSec else sample.sySec
-            if (primarySec <= 0.05) {
-                return null to "Cam ${if (camera == CameraView.A) "1" else "2"}: hold duration too short for 1-capture fit."
-            }
-            val slope = (sample.uPx - h) / primarySec
-            if (!slope.isFinite() || abs(slope) < 1e-3) {
-                return null to "Cam ${if (camera == CameraView.A) "1" else "2"}: claw didn't move enough on primary axis — add another calibration."
-            }
-            val a = if (camera == CameraView.A) slope else 0.0
-            val b = if (camera == CameraView.B) slope else 0.0
-            return CameraFit(
-                camera = camera,
-                h = h,
-                a = a,
-                b = b,
-                p = 0.0,
-                q = 0.0,
-                nxSeparable = false,
-                nySeparable = false,
-                residualsByRowId = mapOf(sample.id to 0.0),
-                outlierRowIds = emptyList(),
-                medianAbsResidual = 0.0,
-                quality = FitQuality.SINGLE_CAPTURE
-            ) to null
-        }
-
-        return null to "Cam ${if (camera == CameraView.A) "1" else "2"}: tap idle claw at Start OR add 1 more varied calibration."
+        return null to "Camera ${camera.name}: need three independent positions. Capture the start, after X, and after Z, or add a varied game."
     }
 
     private fun solveFullOls(
         camera: CameraView,
         rows: List<CalibrationTapRow>,
-        outlierMultiplier: Double
+        outlierMultiplier: Double,
+        checkOutliers: Boolean = true
     ): Pair<CameraFit?, String?> {
         val nxDistinct = rows.map { it.nxCount }.distinct().size
         val nyDistinct = rows.map { it.nyCount }.distinct().size
@@ -343,7 +320,8 @@ object FitMath {
         val absList = residuals.values.map { abs(it) }
         val medAbs = median(absList)
         val design = rows.map { designRow(it, nxVary, nyVary) }
-        val outlierCandidates = rows.indices.mapNotNull { heldOutIndex ->
+        val reviewIndices = if (checkOutliers) rows.indices else IntRange.EMPTY
+        val outlierCandidates = reviewIndices.mapNotNull { heldOutIndex ->
             val trainingRows = rows.indices.filter { it != heldOutIndex }
             val trainingDesign = Array(trainingRows.size) { i -> design[trainingRows[i]] }
             val trainingTargets = DoubleArray(trainingRows.size) { i -> rows[trainingRows[i]].uPx }
@@ -380,7 +358,7 @@ object FitMath {
             residualsByRowId = residuals,
             outlierRowIds = outliers,
             medianAbsResidual = medAbs,
-            quality = FitQuality.FULL_OLS
+            quality = if (nxVary && nyVary) FitQuality.FULL_OLS else FitQuality.PARTIAL_PLANE
         ) to null
     }
 
@@ -391,15 +369,16 @@ object FitMath {
     fun fitBoth(
         allRows: List<CalibrationTapRow>,
         profile: MachineProfile,
-        allowProgressive: Boolean = true
+        allowProgressive: Boolean = true,
+        checkOutliers: Boolean = true
     ): TwoCameraFitResult {
         val (fitA, errA) = if (allowProgressive) {
-            fitCameraProgressive(CameraView.A, allRows, profile.outlierMedianMultiplier)
+            fitCameraProgressive(CameraView.A, allRows, profile.outlierMedianMultiplier, checkOutliers)
         } else {
             fitCamera(CameraView.A, allRows, profile.outlierMedianMultiplier)
         }
         val (fitB, errB) = if (allowProgressive) {
-            fitCameraProgressive(CameraView.B, allRows, profile.outlierMedianMultiplier)
+            fitCameraProgressive(CameraView.B, allRows, profile.outlierMedianMultiplier, checkOutliers)
         } else {
             fitCamera(CameraView.B, allRows, profile.outlierMedianMultiplier)
         }
@@ -408,12 +387,12 @@ object FitMath {
         var modelError: String? = null
 
         if (fitA != null && fitB != null) {
-            cameraSeparation = normalizedCameraDeterminant(fitA, fitB)
-            if (cameraSeparation == null || cameraSeparation <= profile.camerasTooAlikeLimit) {
+            cameraSeparation = cameraSeparation(fitA.a, fitA.b, fitB.a, fitB.b) ?: 0.0
+            if (cameraSeparation < profile.camerasTooAlikeLimit) {
                 modelError = String.format(
                     java.util.Locale.US,
                     "Camera views are too similar (normalized determinant %s; must be > %.2f). Recalibrate with distinct views.",
-                    cameraSeparation?.let { String.format(java.util.Locale.US, "%.3f", it) } ?: "unavailable",
+                    String.format(java.util.Locale.US, "%.3f", cameraSeparation),
                     profile.camerasTooAlikeLimit
                 )
             }
@@ -437,15 +416,11 @@ object FitMath {
             }
         }
 
-        val orderedActive = allRows.filter { !it.dropped && (it.nxCount > 0 || it.nyCount > 0) }
-        val pooledResiduals = orderedActive.mapNotNull { row ->
-            when (row.camera) {
-                CameraView.A -> fitA?.residualsByRowId?.get(row.id)
-                CameraView.B -> fitB?.residualsByRowId?.get(row.id)
-            }
-        }
-        val rms = computeRms(pooledResiduals, profile.scoreWindowSize)
-        val score = computeScore(rms, profile.prizeWidthPx)
+        val observedMisses = allRows.filter { !it.dropped }
+            .sortedWith(compareBy(CalibrationTapRow::timestampMs, CalibrationTapRow::id))
+            .mapNotNull { it.predictionMissPx }
+        val rms = computeRms(observedMisses, profile.scoreWindowSize)
+        val score = verifiedScore(allRows.sortedWith(compareBy(CalibrationTapRow::timestampMs, CalibrationTapRow::id)), profile)
         val overallQuality = when {
             fitA == null || fitB == null -> null
             fitA.quality == FitQuality.SINGLE_CAPTURE || fitB.quality == FitQuality.SINGLE_CAPTURE -> FitQuality.SINGLE_CAPTURE
@@ -467,67 +442,40 @@ object FitMath {
         )
     }
 
-    /**
-     * Solves c = (X^T X)^(-1) X^T u via Gaussian elimination with partial pivoting.
-     * Returns null if X^T X is singular or ill-conditioned.
-     */
+    /** Scaled QR least squares. Returns null when independent coefficients cannot be estimated. */
     fun solveOrdinaryLeastSquares(x: Array<DoubleArray>, u: DoubleArray): DoubleArray? {
-        if (x.isEmpty()) return null
-        val n = x.size
-        val cols = x[0].size
-        if (n < cols) return null
+        val cols = x.firstOrNull()?.size ?: return null
+        if (cols == 0 || x.size < cols || u.size != x.size ||
+            x.any { it.size != cols || it.any { value -> !value.isFinite() } } ||
+            u.any { !it.isFinite() }
+        ) return null
 
-        val ata = Array(cols) { DoubleArray(cols) }
-        val atu = DoubleArray(cols)
-        for (i in 0 until n) {
-            val row = x[i]
-            val target = u[i]
-            for (r in 0 until cols) {
-                atu[r] += row[r] * target
-                for (c in 0 until cols) {
-                    ata[r][c] += row[r] * row[c]
-                }
+        val vectors = Array(cols) { col -> DoubleArray(x.size) { row -> x[row][col] } }
+        val scale = DoubleArray(cols) { sqrt(dot(vectors[it], vectors[it])) }
+        val upper = Array(cols) { DoubleArray(cols) }
+        val projected = DoubleArray(cols)
+        for (col in vectors.indices) {
+            if (scale[col] <= PIVOT_EPS || !scale[col].isFinite()) return null
+            val v = vectors[col]
+            for (row in v.indices) v[row] /= scale[col]
+            for (prev in 0 until col) {
+                val q = vectors[prev]
+                val projection = dot(q, v)
+                upper[prev][col] = projection
+                for (row in v.indices) v[row] -= projection * q[row]
             }
+            val norm = sqrt(dot(v, v))
+            if (norm <= PIVOT_EPS) return null
+            upper[col][col] = norm
+            for (row in v.indices) v[row] /= norm
+            projected[col] = dot(v, u)
         }
-
-        val aug = Array(cols) { r ->
-            DoubleArray(cols + 1) { c -> if (c < cols) ata[r][c] else atu[r] }
+        val result = DoubleArray(cols)
+        for (col in cols - 1 downTo 0) {
+            val remainder = (col + 1 until cols).sumOf { upper[col][it] * result[it] }
+            result[col] = (projected[col] - remainder) / upper[col][col]
         }
-
-        for (col in 0 until cols) {
-            var pivotRow = col
-            var bestVal = abs(aug[col][col])
-            for (r in col + 1 until cols) {
-                val candidate = abs(aug[r][col])
-                if (candidate > bestVal) {
-                    bestVal = candidate
-                    pivotRow = r
-                }
-            }
-            if (!bestVal.isFinite() || bestVal < PIVOT_EPS) return null
-
-            if (pivotRow != col) {
-                val tmp = aug[col]
-                aug[col] = aug[pivotRow]
-                aug[pivotRow] = tmp
-            }
-
-            val pivot = aug[col][col]
-            for (c in col..cols) aug[col][c] /= pivot
-
-            for (r in 0 until cols) {
-                if (r == col) continue
-                val factor = aug[r][col]
-                if (factor == 0.0) continue
-                for (c in col..cols) {
-                    aug[r][c] -= factor * aug[col][c]
-                }
-            }
-        }
-
-        val result = DoubleArray(cols) { r -> aug[r][cols] }
-        if (result.any { !it.isFinite() }) return null
-        return result
+        return DoubleArray(cols) { result[it] / scale[it] }.takeIf { it.all(Double::isFinite) }
     }
 
     private fun roundKey(v: Double): Long = (v * 1000.0).roundToLong()

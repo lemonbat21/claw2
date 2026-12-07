@@ -15,4 +15,7 @@ enum class ButtonAnchor(val displayName: String, val shortLabel: String) {
     CAMERA_SWITCH("Camera Flip", "CAM")
 }
 
-data class AnchorPoint(val x: Float, val y: Float)
+data class AnchorPoint(val x: Float, val y: Float) {
+    fun isInside(width: Int, height: Int): Boolean =
+        x >= 0f && y >= 0f && x < width && y < height
+}

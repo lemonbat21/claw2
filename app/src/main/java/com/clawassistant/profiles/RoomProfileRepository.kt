@@ -78,9 +78,7 @@ class RoomProfileRepository(
         val copy = source.copy(id = 0, name = newName, createdAt = now, updatedAt = now)
         val insertedId = db.withTransaction {
             val newId = dao.insert(copy)
-            for (tap in dao.getTaps(id)) {
-                dao.insertTap(tap.copy(id = 0, profileId = newId))
-            }
+            dao.insertTaps(dao.getTaps(id).map { it.copy(id = 0, profileId = newId) })
             newId
         }
         return ProfileResult.Ok(copy.copy(id = insertedId))
@@ -109,25 +107,29 @@ class RoomProfileRepository(
         return ProfileResult.Ok(updated)
     }
 
-    override suspend fun addTap(row: CalibrationTapRow): Long = dao.insertTap(row)
-
-    override suspend fun setTapDropped(tapId: Long, dropped: Boolean) =
-        dao.setTapDropped(tapId, dropped)
-
-    override suspend fun deleteTap(tapId: Long) = dao.deleteTap(tapId)
+    override suspend fun updateCalibration(
+        profileId: Long,
+        add: List<CalibrationTapRow>,
+        removeIds: List<Long>,
+        transform: (MachineProfile, List<CalibrationTapRow>) -> MachineProfile
+    ): MachineProfile? = db.withTransaction {
+        val profile = dao.getById(profileId) ?: return@withTransaction null
+        if (removeIds.isNotEmpty()) dao.deleteTaps(profileId, removeIds)
+        if (add.isNotEmpty()) dao.insertTaps(add)
+        val updated = transform(profile, dao.getTaps(profileId)).copy(updatedAt = System.currentTimeMillis())
+        dao.update(updated)
+        updated
+    }
 
     override suspend fun clearCalibration(profileId: Long): ProfileResult<MachineProfile> {
-        val current = dao.getById(profileId) ?: return ProfileResult.Error("Profile not found")
         val cleared = db.withTransaction {
+            val current = dao.getById(profileId) ?: return@withTransaction null
             dao.clearTaps(profileId)
-            val updated = current.copy(
+            val updated = current.withoutFit().copy(
                 updatedAt = System.currentTimeMillis(),
                 tmaxXSec = null,
                 tmaxYSec = null,
-                hA = null, a = null, b = null, pA = null, qA = null,
-                hB = null, d = null, e = null, pB = null, qB = null,
-                wobbleSigmaPx = null,
-                calibrationScore = null,
+                prizeWidthPx = null,
                 prizeTapAx = null,
                 prizeTapAy = null,
                 prizeTapBx = null,
@@ -139,7 +141,7 @@ class RoomProfileRepository(
             dao.update(updated)
             updated
         }
-        return ProfileResult.Ok(cleared)
+        return cleared?.let { ProfileResult.Ok(it) } ?: ProfileResult.Error("Profile not found")
     }
 
     override suspend fun delete(id: Long): ProfileResult<Unit> {

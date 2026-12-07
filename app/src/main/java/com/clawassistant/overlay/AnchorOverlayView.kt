@@ -3,6 +3,7 @@ package com.clawassistant.overlay
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
+import androidx.core.graphics.ColorUtils
 import android.graphics.DashPathEffect
 import android.graphics.Paint
 import android.graphics.RectF
@@ -24,7 +25,7 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 
 /**
- * Full-screen overlay showing only the active profile's anchors (PLAY/X/Z + CAM in 1-button mode),
+ * Full-screen overlay showing only the active profile's anchors (Play / control in single-button mode),
  * visual prize reticles, live predicted claw dot, drag-the-dot correction UI, and tap catcher.
  *
  * When not in editMode, tapRequest, or dragDotMode, OverlayService sets FLAG_NOT_TOUCHABLE
@@ -36,13 +37,9 @@ class AnchorOverlayView(context: Context) : View(context) {
     var onEditDoneClicked: (() -> Unit)? = null
     var onCalibrationTap: ((rawX: Float, rawY: Float, mode: TapTargetMode) -> Unit)? = null
     var onCalibrationSkipTap: (() -> Unit)? = null
-    var onCalibrationCancel: (() -> Unit)? = null
-    var onQuickFlipCamera: (() -> Unit)? = null
     var onTogglePassThrough: (() -> Unit)? = null
     var onProtectedAnchorTapped: ((ButtonAnchor) -> Unit)? = null
     var onDragDotMoved: ((newU: Double) -> Unit)? = null
-    var onDragDotSave: (() -> Unit)? = null
-    var onDragDotSkip: (() -> Unit)? = null
 
     private val density = resources.displayMetrics.density
     private val handleRadiusPx = 25f * density
@@ -54,15 +51,11 @@ class AnchorOverlayView(context: Context) : View(context) {
     private var doneEditRect: RectF? = null
     private val tapModeRects = HashMap<TapTargetMode, RectF>()
     private var confirmTapRect: RectF? = null
-    private var flipCamRect: RectF? = null
     private var passThroughRect: RectF? = null
     private var skipRect: RectF? = null
-    private var cancelTapRect: RectF? = null
 
     private var nudgeLeftRect: RectF? = null
     private var nudgeRightRect: RectF? = null
-    private var saveDotRect: RectF? = null
-    private var skipDotRect: RectF? = null
 
     private var profile: MachineProfile? = null
     private var editMode: Boolean = false
@@ -104,27 +97,27 @@ class AnchorOverlayView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
     private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textSize = 11.5f * density
         textAlign = Paint.Align.CENTER
     }
     private val badgeBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(232, 4, 8, 5)
+        color = ColorUtils.setAlphaComponent(HudTheme.BLACK, 232)
     }
     private val badgeBorderPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.5f * density
     }
     private val bannerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         textSize = 12f * density
         color = HudTheme.GREEN_BRIGHT
         textAlign = Paint.Align.CENTER
     }
     private val headerBgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.FILL
-        color = Color.argb(238, 12, 22, 14)
+        color = ColorUtils.setAlphaComponent(HudTheme.SURFACE, 238)
     }
     private val crosshairPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
@@ -138,12 +131,12 @@ class AnchorOverlayView(context: Context) : View(context) {
     private val verticalLineGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 8f * density
-        color = Color.argb(95, 46, 230, 197)
+        color = ColorUtils.setAlphaComponent(HudTheme.CYAN, 95)
     }
     private val ghostLinePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeWidth = 1.8f * density
-        color = Color.argb(145, 240, 180, 41)
+        color = ColorUtils.setAlphaComponent(HudTheme.AMBER, 145)
         pathEffect = DashPathEffect(floatArrayOf(6f * density, 5f * density), 0f)
     }
 
@@ -180,7 +173,7 @@ class AnchorOverlayView(context: Context) : View(context) {
         this.firstEdgePreviewX = firstEdgePreviewX
         if (!editMode) draggingAnchor = null
         if (dragDotState == null) draggingDot = false
-        val anchors = profile?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY, ButtonAnchor.CAMERA_SWITCH)
+        val anchors = profile?.visibleAnchors() ?: listOf(ButtonAnchor.PLAY)
         if (selectedAnchor !in anchors && anchors.isNotEmpty()) {
             selectedAnchor = anchors.first()
         }
@@ -228,13 +221,13 @@ class AnchorOverlayView(context: Context) : View(context) {
         firstEdgePreviewX?.let { edgeRawX ->
             val lx = edgeRawX - screenLoc[0]
             canvas.drawLine(lx, 120f * density, lx, height.toFloat(), ghostLinePaint)
-            drawLabelBadge(canvas, lx, 152f * density, "LEFT EDGE", HudTheme.AMBER)
+            drawLabelBadge(canvas, lx, 152f * density, "First edge", HudTheme.AMBER)
         }
 
         if (editMode) {
-            drawEditHeaderAndPills(canvas, p)
+            drawAnchorPicker(canvas, p)
         } else {
-            tapRequest?.let { drawTapCatcherOverlay(canvas, p, it) }
+            tapRequest?.let { drawTapCatcherOverlay(canvas, it) }
         }
     }
 
@@ -283,53 +276,20 @@ class AnchorOverlayView(context: Context) : View(context) {
     }
 
     private fun drawDragDotOverlay(canvas: Canvas, drag: DragDotOverlayState) {
-        val topMargin = 38f * density
-        val bannerRect = RectF(12f * density, topMargin, width - 12f * density, topMargin + 40f * density)
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, headerBgPaint)
-        badgeBorderPaint.color = HudTheme.CYAN
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, badgeBorderPaint)
-        val camStr = if (drag.camera == CameraView.A) "CAM 1 (FRONT)" else "CAM 2 (SIDE)"
-        val missSign = if (drag.missPx >= 0) "+" else ""
-        val bannerText = "$camStr: DRAG DOT TO CLAW (${missSign}${drag.missPx.roundToInt()}px)"
-        val textY = bannerRect.centerY() - (bannerPaint.descent() + bannerPaint.ascent()) / 2f
-        canvas.drawText(bannerText, bannerRect.centerX(), textY, bannerPaint)
-
-        // Control chips below banner
-        val barTop = bannerRect.bottom + 8f * density
-        val barBottom = barTop + 44f * density
-        val gap = 6f * density
-        val totalW = width - 24f * density
-        val weights = floatArrayOf(0.8f, 0.8f, 1.4f, 0.9f)
-        val totalWeight = weights.sum()
-        val usableW = totalW - gap * (weights.size - 1)
-        var x = 12f * density
-
-        val lRect = RectF(x, barTop, x + usableW * (weights[0] / totalWeight), barBottom)
-        nudgeLeftRect = lRect
-        drawChip(canvas, lRect, "← 4px", HudTheme.GREEN, false)
-        x = lRect.right + gap
-
-        val rRect = RectF(x, barTop, x + usableW * (weights[1] / totalWeight), barBottom)
-        nudgeRightRect = rRect
-        drawChip(canvas, rRect, "4px →", HudTheme.GREEN, false)
-        x = rRect.right + gap
-
-        val sRect = RectF(x, barTop, x + usableW * (weights[2] / totalWeight), barBottom)
-        saveDotRect = sRect
-        drawChip(canvas, sRect, "✓ SAVE FIX", HudTheme.CYAN, true)
-        x = sRect.right + gap
-
-        val kRect = RectF(x, barTop, x + usableW * (weights[3] / totalWeight), barBottom)
-        skipDotRect = kRect
-        drawChip(canvas, kRect, "SKIP", HudTheme.AMBER, false)
-
-        val ly = (drag.dotY - screenLoc[1]).coerceIn(barBottom + 44f * density, height - 70f * density)
+        val top = (height - 52f * density).coerceAtLeast(0f)
+        val left = RectF(8f * density, top, 84f * density, top + 44f * density)
+        val right = RectF(left.right + 6f * density, top, left.right + 82f * density, left.bottom)
+        nudgeLeftRect = left
+        nudgeRightRect = right
+        drawChip(canvas, left, "← 4 px", HudTheme.GREEN, false)
+        drawChip(canvas, right, "4 px →", HudTheme.GREEN, false)
+        val ly = (drag.dotY - screenLoc[1]).coerceIn(0f, height.toFloat())
         val ghostX = drag.predictedU.toFloat() - screenLoc[0]
         val curX = drag.currentU.toFloat() - screenLoc[0]
 
         // Ghost dot + faint connecting miss line
-        canvas.drawLine(ghostX, barBottom + 10f * density, ghostX, height.toFloat(), ghostLinePaint)
-        fillPaint.color = Color.argb(145, 240, 180, 41)
+        canvas.drawLine(ghostX, 0f, ghostX, height.toFloat(), ghostLinePaint)
+        fillPaint.color = ColorUtils.setAlphaComponent(HudTheme.AMBER, 145)
         canvas.drawCircle(ghostX, ly, 8f * density, fillPaint)
         if (abs(curX - ghostX) > 2f) {
             canvas.drawLine(ghostX, ly, curX, ly, ghostLinePaint)
@@ -337,131 +297,51 @@ class AnchorOverlayView(context: Context) : View(context) {
 
         // Current draggable dot
         if (HudTheme.fluorescentGlowEnabled) {
-            canvas.drawLine(curX, barBottom + 10f * density, curX, height.toFloat(), verticalLineGlowPaint)
+            canvas.drawLine(curX, 0f, curX, height.toFloat(), verticalLineGlowPaint)
         }
-        canvas.drawLine(curX, barBottom + 10f * density, curX, height.toFloat(), verticalLinePaint)
-        val drawY = if (draggingDot) (ly - fingerOffsetPx).coerceAtLeast(barBottom + 24f * density) else ly
+        canvas.drawLine(curX, 0f, curX, height.toFloat(), verticalLinePaint)
+        val drawY = if (draggingDot) (ly - fingerOffsetPx).coerceAtLeast(16f * density) else ly
         fillPaint.color = HudTheme.CYAN
         canvas.drawCircle(curX, drawY, 13f * density, fillPaint)
         ringPaint.color = HudTheme.BLACK
         canvas.drawCircle(curX, drawY, 13f * density, ringPaint)
-        drawLabelBadge(canvas, curX, drawY - 26f * density, "DRAG TO CLAW", HudTheme.CYAN)
     }
 
-    private fun drawTapCatcherOverlay(canvas: Canvas, profile: MachineProfile, req: CalTapRequest) {
-        val topMargin = 38f * density
-        val bannerRect = RectF(12f * density, topMargin, width - 12f * density, topMargin + 40f * density)
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, headerBgPaint)
-        badgeBorderPaint.color = HudTheme.GREEN
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, badgeBorderPaint)
-        val textY = bannerRect.centerY() - (bannerPaint.descent() + bannerPaint.ascent()) / 2f
-        canvas.drawText(req.prompt, bannerRect.centerX(), textY, bannerPaint)
-
+    private fun drawTapCatcherOverlay(canvas: Canvas, req: CalTapRequest) {
         tapModeRects.clear()
         confirmTapRect = null
-        flipCamRect = null
-        passThroughRect = null
         skipRect = null
-        cancelTapRect = null
-
-        val gap = 6f * density
-        val totalW = width - 24f * density
-        val row1Top = bannerRect.bottom + 8f * density
-        val row1Bottom = row1Top + 42f * density
-        var guideTop = row1Bottom + 8f * density
-
-        if (req.allowEdgeRuler) {
-            // Row 1: Target mode chips (3 spacious chips)
-            val modes = TapTargetMode.values()
-            val modeW = (totalW - gap * (modes.size - 1)) / modes.size
-            modes.forEachIndexed { i, mode ->
-                val left = 12f * density + i * (modeW + gap)
-                val rect = RectF(left, row1Top, left + modeW, row1Bottom)
-                tapModeRects[mode] = rect
-                val enabled = mode == TapTargetMode.FEATURE || (profile.clawWidthPx ?: 0.0) > 0.0
-                val selected = tapMode == mode
-                val color = when {
-                    !enabled -> HudTheme.GREEN_DIM
-                    selected -> HudTheme.CYAN
-                    else -> HudTheme.GREEN
-                }
-                val label = if (mode != TapTargetMode.FEATURE && !enabled) "${mode.label}?" else mode.label
-                drawChip(canvas, rect, label, color, selected)
-            }
-
-            // Row 2: Flip / Game / Skip / Cancel (spacious 2nd row)
-            val row2Top = row1Bottom + 6f * density
-            val row2Bottom = row2Top + 40f * density
-            guideTop = row2Bottom + 8f * density
-
-            val row2Count = if (req.allowSkip) 4 else 3
-            val w2 = (totalW - gap * (row2Count - 1)) / row2Count
-            var col = 0
-
-            val fRect = RectF(12f * density + col * (w2 + gap), row2Top, 12f * density + col * (w2 + gap) + w2, row2Bottom)
-            flipCamRect = fRect
-            drawChip(canvas, fRect, "🔄 FLIP", HudTheme.GREEN, false)
-            col++
-
-            val pRect = RectF(12f * density + col * (w2 + gap), row2Top, 12f * density + col * (w2 + gap) + w2, row2Bottom)
-            passThroughRect = pRect
-            drawChip(canvas, pRect, "✋ GAME", HudTheme.AMBER, false)
-            col++
-
-            if (req.allowSkip) {
-                val sRect = RectF(12f * density + col * (w2 + gap), row2Top, 12f * density + col * (w2 + gap) + w2, row2Bottom)
-                skipRect = sRect
-                drawChip(canvas, sRect, "SKIP", HudTheme.AMBER, false)
-                col++
-            }
-            val cRect = RectF(12f * density + col * (w2 + gap), row2Top, 12f * density + col * (w2 + gap) + w2, row2Bottom)
-            cancelTapRect = cRect
-            drawChip(canvas, cRect, "CANCEL", HudTheme.RED, false)
-        } else {
-            // Single spacious row (3-4 chips max)
-            val count = (if (req.requireConfirm) 1 else 0) + 2 + (if (req.allowSkip) 1 else 0) + 1
-            val chipW = (totalW - gap * (count - 1)) / count
-            var idx = 0
-
-            if (req.requireConfirm) {
-                val hasDraft = confirmedDraftX != null
-                val left = 12f * density + idx * (chipW + gap)
-                val rect = RectF(left, row1Top, left + chipW, row1Bottom)
-                confirmTapRect = if (hasDraft) rect else null
-                drawChip(
-                    canvas,
-                    rect,
-                    if (hasDraft) "✓ SAVE" else "TAP ITEM",
-                    if (hasDraft) HudTheme.CYAN else HudTheme.GREEN_DIM,
-                    hasDraft
-                )
-                idx++
-            }
-
-            val flipLeft = 12f * density + idx * (chipW + gap)
-            val fRect = RectF(flipLeft, row1Top, flipLeft + chipW, row1Bottom)
-            flipCamRect = fRect
-            drawChip(canvas, fRect, "🔄 FLIP", HudTheme.GREEN, false)
-            idx++
-
-            val passLeft = 12f * density + idx * (chipW + gap)
-            val pRect = RectF(passLeft, row1Top, passLeft + chipW, row1Bottom)
-            passThroughRect = pRect
-            drawChip(canvas, pRect, "✋ GAME", HudTheme.AMBER, false)
-            idx++
-
-            if (req.allowSkip) {
-                val left = 12f * density + idx * (chipW + gap)
-                val rect = RectF(left, row1Top, left + chipW, row1Bottom)
-                skipRect = rect
-                drawChip(canvas, rect, "SKIP", HudTheme.AMBER, false)
-                idx++
-            }
-            val cancelLeft = 12f * density + idx * (chipW + gap)
-            val cRect = RectF(cancelLeft, row1Top, cancelLeft + chipW, row1Bottom)
-            cancelTapRect = cRect
-            drawChip(canvas, cRect, "CANCEL", HudTheme.RED, false)
+        val gap = 4f * density
+        val count = 2 + (if (req.allowEdgeRuler) 3 else 0) + (if (req.allowSkip) 1 else 0)
+        val chipWidth = (width - (count + 1) * gap) / count
+        val top = (height - 52f * density).coerceAtLeast(0f)
+        var x = gap
+        fun cell(): RectF {
+            val rect = RectF(x, top, x + chipWidth, top + 44f * density)
+            x += chipWidth + gap
+            return rect
         }
+        val save = cell()
+        val hasDraft = confirmedDraftX != null
+        confirmTapRect = save
+        drawChip(canvas, save, "Save", if (hasDraft) HudTheme.CYAN else HudTheme.GREEN_DIM, hasDraft)
+        if (req.allowEdgeRuler) {
+            for (mode in TapTargetMode.entries) {
+                val rect = cell()
+                tapModeRects[mode] = rect
+                val selected = tapMode == mode
+                drawChip(canvas, rect, mode.label, if (selected) HudTheme.CYAN else HudTheme.GREEN, selected)
+            }
+        }
+        if (req.allowSkip) {
+            val skip = cell()
+            skipRect = skip
+            drawChip(canvas, skip, "Hidden", HudTheme.AMBER, false)
+        }
+        val game = cell()
+        passThroughRect = game
+        drawChip(canvas, game, "Game", HudTheme.GREEN, false)
+        val guideTop = 0f
 
         // Vertical laser guide + crosshair for either live finger drag OR confirmed prize draft
         val uRaw = previewTapRawX ?: confirmedDraftX
@@ -482,7 +362,7 @@ class AnchorOverlayView(context: Context) : View(context) {
                 canvas.drawLine(lx, ly - r - 6f * density, lx, ly + r + 6f * density, crosshairPaint)
             }
             val badgeText = if (req.requireConfirm && previewTapRawX == null) {
-                "TAP ✓ SAVE ABOVE (u=${uRaw.roundToInt()})"
+                "x = ${uRaw.roundToInt()} px"
             } else {
                 "u=${uRaw.roundToInt()}px"
             }
@@ -492,10 +372,10 @@ class AnchorOverlayView(context: Context) : View(context) {
     }
 
     private fun drawChip(canvas: Canvas, rect: RectF, text: String, color: Int, selected: Boolean) {
-        fillPaint.color = if (selected) Color.argb(232, 16, 48, 42) else Color.argb(225, 4, 9, 5)
-        canvas.drawRoundRect(rect, 4f * density, 4f * density, fillPaint)
+        fillPaint.color = if (selected) ColorUtils.setAlphaComponent(HudTheme.SURFACE_PRESSED, 232) else ColorUtils.setAlphaComponent(HudTheme.BLACK, 225)
+        canvas.drawRoundRect(rect, 9f * density, 9f * density, fillPaint)
         badgeBorderPaint.color = color
-        canvas.drawRoundRect(rect, 4f * density, 4f * density, badgeBorderPaint)
+        canvas.drawRoundRect(rect, 9f * density, 9f * density, badgeBorderPaint)
         labelPaint.color = color
         val y = rect.centerY() - (labelPaint.descent() + labelPaint.ascent()) / 2f
         canvas.drawText(text, rect.centerX(), y, labelPaint)
@@ -514,27 +394,16 @@ class AnchorOverlayView(context: Context) : View(context) {
         canvas.drawText(text, rect.centerX(), baseY, labelPaint)
     }
 
-    private fun drawEditHeaderAndPills(canvas: Canvas, profile: MachineProfile) {
-        val topMargin = 38f * density
-        val bannerRect = RectF(12f * density, topMargin, width - 12f * density, topMargin + 40f * density)
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, headerBgPaint)
-        badgeBorderPaint.color = HudTheme.BANANA_ACCENT
-        canvas.drawRoundRect(bannerRect, 4f * density, 4f * density, badgeBorderPaint)
-        val textY = bannerRect.centerY() - (bannerPaint.descent() + bannerPaint.ascent()) / 2f
-        val msg = if (profile.singleButtonMode) {
-            "SELECT PIN ABOVE & TAP/DRAG ON GAME BUTTON"
-        } else {
-            "SELECT PIN & TAP/DRAG ON GAME BUTTON"
-        }
-        canvas.drawText(msg, bannerRect.centerX(), textY, bannerPaint)
-
+    private fun drawAnchorPicker(canvas: Canvas, profile: MachineProfile) {
         pillRects.clear()
+        doneEditRect = null
+        if (profile.singleButtonMode) return
         val anchors = profile.visibleAnchors()
         val gap = 6f * density
         val totalW = width - 24f * density
-        val count = anchors.size + 1 // +1 for DONE button
+        val count = anchors.size + 1
         val pillW = (totalW - gap * (count - 1)) / count
-        val pillTop = bannerRect.bottom + 8f * density
+        val pillTop = (height - 52f * density).coerceAtLeast(0f)
         val pillBottom = pillTop + 42f * density
 
         anchors.forEachIndexed { idx, anchor ->
@@ -555,7 +424,7 @@ class AnchorOverlayView(context: Context) : View(context) {
         val doneLeft = 12f * density + anchors.size * (pillW + gap)
         val dRect = RectF(doneLeft, pillTop, doneLeft + pillW, pillBottom)
         doneEditRect = dRect
-        drawChip(canvas, dRect, "✓ DONE", HudTheme.GREEN_BRIGHT, true)
+        drawChip(canvas, dRect, "Lock", HudTheme.GREEN_BRIGHT, true)
     }
 
     private fun drawAnchor(
@@ -668,11 +537,16 @@ class AnchorOverlayView(context: Context) : View(context) {
                 if (draggingAnchor == anchor) invalidate()
                 return true
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                draggingAnchor = null
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
                 val anchor = draggingAnchor ?: return false
                 val finalPoint = AnchorPoint(
-                    event.rawX.coerceIn(screenLoc[0].toFloat(), (screenLoc[0] + width).toFloat()),
-                    event.rawY.coerceIn(screenLoc[1].toFloat(), (screenLoc[1] + height).toFloat())
+                    event.rawX.coerceIn(screenLoc[0].toFloat(), (screenLoc[0] + width - 1).coerceAtLeast(screenLoc[0]).toFloat()),
+                    event.rawY.coerceIn(screenLoc[1].toFloat(), (screenLoc[1] + height - 1).coerceAtLeast(screenLoc[1]).toFloat())
                 )
                 draggingAnchor = null
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -705,22 +579,6 @@ class AnchorOverlayView(context: Context) : View(context) {
                         return true
                     }
                 }
-                saveDotRect?.let {
-                    if (it.contains(event.x, event.y)) {
-                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        SoundFx.play(SoundFx.Effect.CONFIRM)
-                        onDragDotSave?.invoke()
-                        return true
-                    }
-                }
-                skipDotRect?.let {
-                    if (it.contains(event.x, event.y)) {
-                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        SoundFx.play(SoundFx.Effect.NEXT)
-                        onDragDotSkip?.invoke()
-                        return true
-                    }
-                }
                 draggingDot = true
                 onDragDotMoved?.invoke(event.rawX.toDouble().coerceIn(0.0, (screenLoc[0] + width).toDouble()))
                 return true
@@ -731,7 +589,12 @@ class AnchorOverlayView(context: Context) : View(context) {
                     return true
                 }
             }
-            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+            MotionEvent.ACTION_CANCEL -> {
+                draggingDot = false
+                invalidate()
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
                 if (draggingDot) {
                     draggingDot = false
                     onDragDotMoved?.invoke(event.rawX.toDouble().coerceIn(0.0, (screenLoc[0] + width).toDouble()))
@@ -768,14 +631,6 @@ class AnchorOverlayView(context: Context) : View(context) {
                         return true
                     }
                 }
-                flipCamRect?.let { rect ->
-                    if (rect.contains(event.x, event.y)) {
-                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        SoundFx.play(SoundFx.Effect.TOGGLE)
-                        onQuickFlipCamera?.invoke()
-                        return true
-                    }
-                }
                 passThroughRect?.let { rect ->
                     if (rect.contains(event.x, event.y)) {
                         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
@@ -792,15 +647,6 @@ class AnchorOverlayView(context: Context) : View(context) {
                         return true
                     }
                 }
-                cancelTapRect?.let { rect ->
-                    if (rect.contains(event.x, event.y)) {
-                        performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
-                        SoundFx.play(SoundFx.Effect.BACK)
-                        onCalibrationCancel?.invoke()
-                        return true
-                    }
-                }
-
                 // Never allow tapping the saved CAM or PLAY button anchors to place a prize/claw marker!
                 val camPt = profile.anchorPoint(ButtonAnchor.CAMERA_SWITCH)
                 if (camPt != null && hypot(event.rawX - camPt.x, event.rawY - camPt.y) <= hitRadiusPx) {
@@ -819,10 +665,6 @@ class AnchorOverlayView(context: Context) : View(context) {
 
                 previewTapRawX = event.rawX
                 previewTapRawY = event.rawY
-                if (req.requireConfirm) {
-                    confirmedDraftX = event.rawX
-                    confirmedDraftY = event.rawY
-                }
                 performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP)
                 invalidate()
                 return true
@@ -831,10 +673,6 @@ class AnchorOverlayView(context: Context) : View(context) {
                 if (previewTapRawX != null) {
                     previewTapRawX = event.rawX
                     previewTapRawY = event.rawY
-                    if (req.requireConfirm) {
-                        confirmedDraftX = event.rawX
-                        confirmedDraftY = event.rawY
-                    }
                     invalidate()
                     return true
                 }

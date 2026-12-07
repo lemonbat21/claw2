@@ -1,11 +1,12 @@
 package com.clawassistant.profiles
 
+import androidx.room.Embedded
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
 /**
  * V2 machine profile saved in Room.
- * Stores movable button anchors (1-button PLAY + optional CAM by default),
+ * Stores movable button anchors (shared Play / control by default),
  * every Section F tunable constant, and all Section 7 fitted model/round fields.
  */
 @Entity(tableName = "profiles")
@@ -90,20 +91,32 @@ data class MachineProfile(
     val prizeTapBy: Float? = null,
     val lastTapYaPx: Float? = null,
     val lastTapYbPx: Float? = null,
-    val coverageMask: Int = 0
+    val coverageMask: Int = 0,
+    val clawWidthCamBPx: Double? = null,
+    val modelProvisional: Boolean = true,
+    @Embedded(prefix = "prior_") val correctionBackup: CorrectionModelBackup? = null
 ) {
     companion object {
         const val DEFAULT_CAL_PRESS_LENGTHS = "0.6, 1.2, 1.8"
         const val DEFAULT_CLAW_TAP_FEATURE = "Cable"
     }
 
+    fun clawWidth(camera: CameraView): Double? =
+        if (camera == CameraView.A) clawWidthPx else clawWidthCamBPx
+
     fun visibleAnchors(): List<ButtonAnchor> =
-        if (singleButtonMode) listOf(ButtonAnchor.PLAY, ButtonAnchor.CAMERA_SWITCH)
+        if (singleButtonMode) listOf(ButtonAnchor.PLAY)
         else ButtonAnchor.values().toList()
 
     fun requiredAnchorsPlaced(): Boolean =
         if (singleButtonMode) anchorPoint(ButtonAnchor.PLAY) != null
         else allAnchorsPlaced()
+
+    fun withoutFit(): MachineProfile = copy(
+        hA = null, a = null, b = null, pA = null, qA = null,
+        hB = null, d = null, e = null, pB = null, qB = null,
+        wobbleSigmaPx = null, calibrationScore = null, modelProvisional = true, correctionBackup = null
+    )
 
     fun isModelFitted(): Boolean =
         hA != null && a != null && b != null && pA != null && qA != null &&
@@ -147,4 +160,30 @@ data class MachineProfile(
     fun placedAnchorCount(): Int = visibleAnchors().count { anchorPoint(it) != null }
 
     fun allAnchorsPlaced(): Boolean = visibleAnchors().all { anchorPoint(it) != null }
+}
+
+/** Exact model used before a correction, stored with the same transaction as its measurements. */
+data class CorrectionModelBackup(
+    val roundId: Long,
+    val hA: Double, val a: Double, val b: Double, val pA: Double, val qA: Double,
+    val hB: Double, val d: Double, val e: Double, val pB: Double, val qB: Double,
+    val wobbleSigmaPx: Double?,
+    val modelProvisional: Boolean
+) {
+    fun restore(profile: MachineProfile): MachineProfile = profile.copy(
+        hA = hA, a = a, b = b, pA = pA, qA = qA,
+        hB = hB, d = d, e = e, pB = pB, qB = qB,
+        wobbleSigmaPx = wobbleSigmaPx, modelProvisional = modelProvisional, correctionBackup = null
+    )
+
+    companion object {
+        fun capture(p: MachineProfile, roundId: Long): CorrectionModelBackup? {
+            return CorrectionModelBackup(
+                roundId, p.hA ?: return null, p.a ?: return null, p.b ?: return null,
+                p.pA ?: return null, p.qA ?: return null, p.hB ?: return null,
+                p.d ?: return null, p.e ?: return null, p.pB ?: return null, p.qB ?: return null,
+                p.wobbleSigmaPx, p.modelProvisional
+            )
+        }
+    }
 }

@@ -31,19 +31,16 @@ interface ProfileDao {
     suspend fun deleteById(id: Long)
 
     @Insert
-    suspend fun insertTap(row: CalibrationTapRow): Long
+    suspend fun insertTaps(rows: List<CalibrationTapRow>)
+
+    @Query("DELETE FROM calibration_taps WHERE profileId = :profileId AND id IN (:ids)")
+    suspend fun deleteTaps(profileId: Long, ids: List<Long>)
 
     @Query("SELECT * FROM calibration_taps WHERE profileId = :profileId ORDER BY timestampMs ASC, id ASC")
     fun observeTaps(profileId: Long): Flow<List<CalibrationTapRow>>
 
     @Query("SELECT * FROM calibration_taps WHERE profileId = :profileId ORDER BY timestampMs ASC, id ASC")
     suspend fun getTaps(profileId: Long): List<CalibrationTapRow>
-
-    @Query("UPDATE calibration_taps SET dropped = :dropped WHERE id = :tapId")
-    suspend fun setTapDropped(tapId: Long, dropped: Boolean)
-
-    @Query("DELETE FROM calibration_taps WHERE id = :tapId")
-    suspend fun deleteTap(tapId: Long)
 
     @Query("DELETE FROM calibration_taps WHERE profileId = :profileId")
     suspend fun clearTaps(profileId: Long)
